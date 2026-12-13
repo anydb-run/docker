@@ -1,0 +1,11 @@
+.codegraph
+node_modules
+.DS_Store
+*.swp
+*.swo
+*~
+*.tmp
+.env
+.env.local
+.env.*.local
+/data/

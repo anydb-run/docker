@@ -1,0 +1,20 @@
+# TiKV 9 configuration for Docker Compose demo and dev (API v2 required by anydbd).
+
+[storage]
+api-version = 2
+enable-ttl = true
+reserve-space = "0MB"
+
+# The in-memory engine is incompatible with API v2.
+[in-memory-engine]
+enable = false
+
+[cdc]
+min-ts-interval = "50ms"
+
+[coprocessor]
+region-split-size = "96MiB"
+region-split-keys = 960_000
+
+[resource-control]
+enabled = true

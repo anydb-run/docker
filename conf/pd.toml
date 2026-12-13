@@ -1,0 +1,7 @@
+# PD 9 single-node configuration for Docker Compose demo and dev.
+
+[log]
+level = "info"
+
+[replication]
+max-replicas = 1

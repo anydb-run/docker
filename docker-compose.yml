@@ -1,0 +1,102 @@
+# Minimal AnyDB cluster: single-node PD 9 + TiKV 9 (API v2) + AnyDB (PG / MariaDB / Valkey).
+# Host bind mounts `./data/pd` and `./data/tikv` persist cluster state outside containers.
+#
+# Start with `./up.js` (generates strong random `.env` secrets) or directly with:
+#   mkdir -p data/pd data/tikv
+#   docker compose up -d
+
+name: anydb
+
+services:
+  pd:
+    image: pingcap/pd:${PD_TAG:-v9.0.0-beta.1}
+    container_name: anydb-pd
+    restart: unless-stopped
+    networks:
+      - anydb-net
+    command:
+      - --name=pd
+      - --data-dir=/pd-data
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --initial-cluster=pd=http://pd:2380
+      - --config=/pd.toml
+    volumes:
+      - ./conf/pd.toml:/pd.toml:ro
+      - ./data/pd:/pd-data
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:2379/health']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  tikv:
+    image: pingcap/tikv:${TIKV_TAG:-v9.0.0-beta.1}
+    container_name: anydb-tikv
+    restart: unless-stopped
+    networks:
+      - anydb-net
+    depends_on:
+      pd:
+        condition: service_healthy
+    command:
+      - --config=/tikv.toml
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv:20160
+      - --status-addr=0.0.0.0:20180
+      - --data-dir=/tikv-data
+      - --pd-endpoints=pd:2379
+    volumes:
+      - ./conf/tikv.toml:/tikv.toml:ro
+      - ./data/tikv:/tikv-data
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:20180/status']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  anydb:
+    image: ${ANYDB_IMAGE:-anydb/anydb:latest}
+    container_name: anydb-server
+    restart: unless-stopped
+    networks:
+      - anydb-net
+    depends_on:
+      tikv:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${ANYDB_PG_PORT:-5432}:5432'
+      - '127.0.0.1:${ANYDB_MARIADB_PORT:-3306}:3306'
+      - '127.0.0.1:${ANYDB_VALKEY_PORT:-6379}:6379'
+      - '127.0.0.1:${ANYDB_ADMIN_PORT:-9187}:9187'
+    environment:
+      ANYDB_POSTGRESQL_PASSWORD: '${ANYDB_POSTGRESQL_PASSWORD:-secret}'
+      ANYDB_MARIADB_PASSWORD: '${ANYDB_MARIADB_PASSWORD:-secret}'
+      ANYDB_VALKEY_PASSWORD: '${ANYDB_VALKEY_PASSWORD:-secret}'
+    volumes:
+      - ./conf/anydb.nt:/etc/anydb/anydb.nt:ro
+    healthcheck:
+      test:
+        [
+          'CMD',
+          '/usr/local/bin/anydb',
+          '--pd',
+          'http://pd:2379',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '5432',
+          'doctor'
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+
+networks:
+  anydb-net:
+    driver: bridge
