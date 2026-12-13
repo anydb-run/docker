@@ -1,7 +1,7 @@
 // DbGate web console panel plugin for PostgreSQL, MariaDB, and Valkey.
 
 import { langResolveSet } from '../lib/lang.js'
-import { probeExecAppend } from '../lib/panel.js'
+import { containerLogCheck, probeExecAppend } from '../lib/panel.js'
 
 export const PANEL_ID = 'dbgate',
   PANEL_NAME = 'DbGate',
@@ -13,6 +13,10 @@ export const PANEL_ID = 'dbgate',
   PANEL_DIR_LI = ['dbgate']
 
 const CONTAINER = 'anydb-dbgate',
+  POLL_ATTEMPT_CNT = 20,
+  POLL_DELAY_MS = 500,
+  LOG_ERR_RE = /"level":(50|60)/,
+  LOG_IGNORE_RE = /has no valid access policy/,
   DBGATE_LANG_SET = new Set([
     'en',
     'cs',
@@ -78,7 +82,8 @@ const CONTAINER = 'anydb-dbgate',
       '    const ver = await myD.getVersion(myPool);',
       '    push("mariadb:getVersion", !!ver?.version, String(ver?.versionText || ver?.version || ""));',
       '    const db_li = await myD.listDatabases(myPool);',
-      '    push("mariadb:listDatabases", db_li.some((d) => d.name === "anydb"), "count=" + db_li.length);',
+      '    const db_names = db_li.map((d) => d.name);',
+      '    push("mariadb:listDatabases", db_li.some((d) => d.name === "anydb") && db_names.length === new Set(db_names).size, "dbs=" + db_names.join(","));',
       '    await myD.query(myPool, "DROP TABLE IF EXISTS _anydb_dbgate_probe");',
       '    await myD.query(myPool, "CREATE TABLE _anydb_dbgate_probe (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)");',
       '    await myD.query(myPool, "INSERT INTO _anydb_dbgate_probe VALUES (1, \'ok\')");',
@@ -171,6 +176,62 @@ export const langResolve = (override = '') =>
       Array.isArray(conn_li) && conn_li.length === 3,
       'count=' + (Array.isArray(conn_li) ? conn_li.length : 0)
     ])
+
+    for (const cid of ['pg', 'mariadb']) {
+      await apiJson(
+        base_url + 'server-connections/refresh',
+        token,
+        JSON.stringify({ conid: cid, keepOpen: true })
+      )
+      await apiJson(
+        base_url + 'database-connections/refresh',
+        token,
+        JSON.stringify({ conid: cid, database: 'anydb', keepOpen: true })
+      )
+      let ver = null,
+        db_li = []
+      for (let attempt = 0; attempt < POLL_ATTEMPT_CNT; ++attempt) {
+        ver = await apiJson(
+          base_url + 'server-connections/version',
+          token,
+          JSON.stringify({ conid: cid })
+        )
+        db_li = await apiJson(
+          base_url + 'server-connections/list-databases',
+          token,
+          JSON.stringify({ conid: cid })
+        )
+        if (ver?.version && Array.isArray(db_li) && db_li.length > 0) {
+          break
+        }
+        await Bun.sleep(POLL_DELAY_MS)
+      }
+      const name_li = Array.isArray(db_li) ? db_li.map((d) => d.name) : [],
+        unique_ok =
+          name_li.includes('anydb') &&
+          new Set(name_li).size === name_li.length
+      check_li.push([
+        'http:' + cid + '_version',
+        Boolean(ver?.version),
+        String(ver?.versionText || ver?.version || 'null')
+      ])
+      check_li.push([
+        'http:' + cid + '_databases_unique',
+        unique_ok,
+        name_li.join(',')
+      ])
+      const st = await apiJson(
+        base_url + 'database-connections/structure',
+        token,
+        JSON.stringify({ conid: cid, database: 'anydb' })
+      )
+      check_li.push([
+        'http:' + cid + '_structure',
+        Array.isArray(st?.tables) && !st?.errorMessage,
+        st?.errorMessage || 'tables=' + (st?.tables?.length ?? 0)
+      ])
+    }
+
     const pg_q = await apiJson(
       base_url + 'database-connections/query-data',
       token,
@@ -191,15 +252,36 @@ export const langResolve = (override = '') =>
       Number(maria_q?.rows?.[0]?.ok) === 1,
       JSON.stringify(maria_q?.rows?.[0] ?? maria_q)
     ])
-    const valkey_q = await apiJson(
+
+    await apiJson(
+      base_url + 'database-connections/refresh',
+      token,
+      '{"conid":"valkey","database":"db0","keepOpen":true}'
+    )
+    await apiJson(
       base_url + 'database-connections/call-method',
       token,
-      '{"conid":"valkey","method":"keys","args":["*"]}'
+      '{"conid":"valkey","database":"db0","method":"set","args":["_anydb_dbgate_http_probe","ok"]}'
+    )
+    const valkey_get = await apiJson(
+        base_url + 'database-connections/call-method',
+        token,
+        '{"conid":"valkey","database":"db0","method":"get","args":["_anydb_dbgate_http_probe"]}'
+      ),
+      valkey_keys = await apiJson(
+        base_url + 'database-connections/call-method',
+        token,
+        '{"conid":"valkey","database":"db0","method":"keys","args":["*"]}'
+      )
+    await apiJson(
+      base_url + 'database-connections/call-method',
+      token,
+      '{"conid":"valkey","database":"db0","method":"del","args":["_anydb_dbgate_http_probe"]}'
     )
     check_li.push([
-      'http:valkey_call',
-      Array.isArray(valkey_q),
-      'keys=' + (Array.isArray(valkey_q) ? valkey_q.length : valkey_q?.errorMessage)
+      'http:valkey_roundtrip',
+      valkey_get === 'ok' && Array.isArray(valkey_keys),
+      'get=' + JSON.stringify(valkey_get) + ' keys=' + (Array.isArray(valkey_keys) ? valkey_keys.length : valkey_keys?.errorMessage)
     ])
 
     const script = pluginProbeScript(
@@ -209,6 +291,7 @@ export const langResolve = (override = '') =>
       env_map.get('ANYDB_VALKEY_PASSWORD')
     )
     probeExecAppend(ctx, CONTAINER, ['node', '-e', script], check_li)
+    containerLogCheck(ctx, CONTAINER, LOG_ERR_RE, check_li, LOG_IGNORE_RE)
 
     const passed = check_li.filter((item) => item[1]).length
     return [passed, check_li]

@@ -2,8 +2,9 @@
 
 import { chmod } from 'node:fs/promises'
 import { join } from 'node:path'
+import { execCapture } from '../lib/docker.js'
 import { langResolveMapped } from '../lib/lang.js'
-import { probeExecAppend } from '../lib/panel.js'
+import { containerLogCheck, probeExecAppend } from '../lib/panel.js'
 import { DATA_DIR } from '../lib/path.js'
 
 export const PANEL_ID = 'phpmyadmin',
@@ -17,20 +18,126 @@ export const PANEL_ID = 'phpmyadmin',
 
 const CONTAINER = 'anydb-phpmyadmin',
   PMA_ZH = ['zh_CN', 'zh_TW'],
-  HTTP_ROUTE_LI = [
+  HTTP_MIN_LEN = 5000,
+  SERVER_ROUTE_LI = [
     '/',
     '/index.php?route=/server/databases',
-    '/index.php?route=/server/collations',
-    '/index.php?route=/server/variables',
-    '/index.php?route=/server/engines',
-    '/index.php?route=/server/privileges',
+    '/index.php?route=/server/sql',
+    '/index.php?route=/server/status',
     '/index.php?route=/server/status/processes',
-    '/index.php?route=/database/structure&db=anydb',
-    '/index.php?route=/database/routines&db=anydb',
-    '/index.php?route=/database/triggers&db=anydb',
-    '/index.php?route=/database/events&db=anydb'
+    '/index.php?route=/server/status/queries',
+    '/index.php?route=/server/status/variables',
+    '/index.php?route=/server/status/advisor',
+    '/index.php?route=/server/privileges',
+    '/index.php?route=/server/engines',
+    '/index.php?route=/server/plugins',
+    '/index.php?route=/server/variables',
+    '/index.php?route=/server/collations',
+    '/index.php?route=/server/export',
+    '/index.php?route=/server/import',
+    '/index.php?route=/server/replication'
   ],
-  SQL_ERR_RE = /#(1045|1046|1054|1064|1146|1235)\b/,
+  DB_ROUTE_LI = [
+    '/index.php?route=/database/structure&db=anydb',
+    '/index.php?route=/database/sql&db=anydb',
+    '/index.php?route=/database/search&db=anydb',
+    '/index.php?route=/database/export&db=anydb',
+    '/index.php?route=/database/import&db=anydb',
+    '/index.php?route=/database/operations&db=anydb',
+    '/index.php?route=/database/routines&db=anydb',
+    '/index.php?route=/database/events&db=anydb',
+    '/index.php?route=/database/triggers&db=anydb'
+  ],
+  TABLE_ROUTE_PREFIX_LI = [
+    '/index.php?route=/sql',
+    '/index.php?route=/table/structure',
+    '/index.php?route=/table/sql',
+    '/index.php?route=/table/search',
+    '/index.php?route=/table/change',
+    '/index.php?route=/table/export',
+    '/index.php?route=/table/operations',
+    '/index.php?route=/table/triggers'
+  ],
+  PROBE_TABLE = '_anydb_pma_http_probe',
+  PHP_ERR_RE =
+    /(?:Warning|Notice|Deprecated|Fatal error|Parse error|Uncaught|DivisionByZeroError|TypeError|ValueError)\b[^<\n]{0,160}/,
+  SQL_ERR_RE = /#\d{4}\s*-[^<\n]{0,120}/,
+  LOG_ERR_RE =
+    /PHP (?:Fatal|Warning|Notice|Parse|Deprecated)|Uncaught/,
+  tagStrip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+  htmlIssueFind = (body, expected_lang) => {
+    const clean = body.replace(/<noscript>[\s\S]*?<\/noscript>/gi, ''),
+      php_hit = clean.match(PHP_ERR_RE)
+    if (php_hit) {
+      return 'php: ' + php_hit[0].trim().slice(0, 140)
+    }
+    if (/\bBacktrace\b/.test(clean)) {
+      return 'php backtrace'
+    }
+    const pma_err = clean.match(/<div[^>]+id="pma_errors"[^>]*>([\s\S]*?)<\/div>/i),
+      pma_err_text = pma_err ? tagStrip(pma_err[1]) : ''
+    if (pma_err_text) {
+      return 'pma_errors: ' + pma_err_text.slice(0, 140)
+    }
+    for (const match of clean.matchAll(
+      /<div[^>]+class="[^"]*alert-(?:danger|warning)[^"]*"[^>]*>([\s\S]*?)<\/div>/gi
+    )) {
+      const alert_text = tagStrip(match[1])
+      if (alert_text) {
+        return 'alert: ' + alert_text.slice(0, 140)
+      }
+    }
+    const sql_hit = clean.match(SQL_ERR_RE)
+    if (sql_hit) {
+      return 'sql: ' + sql_hit[0].trim().slice(0, 140)
+    }
+    if (!body.includes('lang="' + expected_lang + '"')) {
+      return 'missing lang=' + expected_lang
+    }
+    return ''
+  },
+  dbiRunCode = (sql) =>
+    [
+      '$_SERVER["SCRIPT_NAME"] = "/index.php";',
+      '$_SERVER["PHP_SELF"] = "/index.php";',
+      '$_SERVER["HTTP_HOST"] = "127.0.0.1";',
+      '$_SERVER["REQUEST_URI"] = "/";',
+      'define("ROOT_PATH", "/var/www/html/");',
+      'define("PHPMYADMIN", true);',
+      'chdir("/var/www/html");',
+      'require_once ROOT_PATH . "libraries/constants.php";',
+      'require_once AUTOLOAD_FILE;',
+      'ob_start();',
+      'PhpMyAdmin\\Common::run(true);',
+      'ob_end_clean();',
+      sql
+    ].join('\n'),
+  httpProbeTableSetup = (ctx) => {
+    execCapture(ctx, CONTAINER, [
+      'php',
+      '-r',
+      dbiRunCode(
+        '$dbi = $GLOBALS["dbi"]; $dbi->selectDb("anydb"); $dbi->tryQuery("DROP TABLE IF EXISTS ' +
+          PROBE_TABLE +
+          '"); $dbi->tryQuery("CREATE TABLE ' +
+          PROBE_TABLE +
+          ' (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)"); $dbi->tryQuery("INSERT INTO ' +
+          PROBE_TABLE +
+          ' VALUES (1, \'ok\')");'
+      )
+    ])
+  },
+  httpProbeTableCleanup = (ctx) => {
+    execCapture(ctx, CONTAINER, [
+      'php',
+      '-r',
+      dbiRunCode(
+        '$dbi = $GLOBALS["dbi"]; $dbi->selectDb("anydb"); $dbi->tryQuery("DROP TABLE IF EXISTS ' +
+          PROBE_TABLE +
+          '");'
+      )
+    ])
+  },
   phpProbeScript = () =>
     [
       '$_SERVER["SCRIPT_NAME"] = "/index.php";',
@@ -49,15 +156,26 @@ const CONTAINER = 'anydb-phpmyadmin',
       '$checks = [];',
       '$add = function ($name, $ok, $detail = "") use (&$checks) { $checks[] = [$name, (bool)$ok, (string)$detail]; };',
       '$add("dbi:superuser", $dbi->isSuperUser(), "isSuperUser=" . ($dbi->isSuperUser() ? "true" : "false"));',
+      '$dbs_res = $dbi->tryQuery("SHOW DATABASES");',
+      '$db_names = [];',
+      'while ($dbs_res && ($r = $dbs_res->fetchRow())) { $db_names[] = $r[0]; }',
+      '$add("dbi:show_databases_unique", count($db_names) > 0 && count($db_names) === count(array_unique($db_names)), implode(",", $db_names));',
       '$q = [',
       '  "no_db_charsets" => "SELECT `CHARACTER_SET_NAME` FROM `information_schema`.`CHARACTER_SETS`",',
       '  "no_db_collapp" => "SELECT `collapp`.`FULL_COLLATION_NAME`, `collapp`.`CHARACTER_SET_NAME` FROM `information_schema`.`COLLATION_CHARACTER_SET_APPLICABILITY` `collapp`",',
       '  "server_databases" => "SELECT *, CAST(BIN_NAME AS CHAR CHARACTER SET utf8) AS SCHEMA_NAME FROM (SELECT BINARY s.SCHEMA_NAME AS BIN_NAME, s.DEFAULT_COLLATION_NAME FROM `information_schema`.SCHEMATA s GROUP BY BINARY s.SCHEMA_NAME, s.DEFAULT_COLLATION_NAME ORDER BY BINARY `SCHEMA_NAME` ASC) a",',
+      '  "info_plugins" => "SELECT * FROM information_schema.PLUGINS ORDER BY PLUGIN_TYPE, PLUGIN_NAME",',
+      '  "mysql_user_priv" => "SELECT *, IF(`Password` = _latin1 \'\', \'N\', \'Y\') AS \'Password\' FROM `mysql`.`user` ORDER BY `User` ASC, `Host` ASC",',
+      '  "table_status_mysql" => "SHOW TABLE STATUS FROM `mysql`",',
       '];',
       'foreach ($q as $name => $sql) {',
       '  $res = $dbi->tryQuery($sql);',
       '  $add("dbi:" . $name, $res !== false, $res === false ? $dbi->getError() : "rows=" . $res->numRows());',
       '}',
+      '$st_res = $dbi->tryQuery("SHOW GLOBAL STATUS");',
+      '$st = [];',
+      'while ($st_res && ($r = $st_res->fetchRow())) { $st[$r[0]] = $r[1]; }',
+      '$add("dbi:status_uptime_questions", intval($st["Uptime"] ?? 0) >= 1 && intval($st["Questions"] ?? 0) >= 1, "Uptime=" . ($st["Uptime"] ?? "missing") . ",Questions=" . ($st["Questions"] ?? "missing"));',
       '$dbi->selectDb("anydb");',
       '$q_db = [',
       '  "expr_functions" => "SELECT CASE WHEN 1=1 THEN \'yes\' ELSE \'no\' END AS c, 2 IN (1, 2, 3) AS i, IFNULL(NULL, \'ok\') AS n, IF(1=2, \'a\', \'b\') AS f, DATE_FORMAT(\'2026-03-14 09:05:07\', \'%Y-%m-%d\') AS d",',
@@ -136,34 +254,104 @@ export const langResolve = (override = '') => langResolveMapped(override, PMA_ZH
   probeRun = async (ctx, env_map) => {
     const base_url = openUrl(env_map.get(PANEL_PORT_KEY)).slice(0, -1),
       expected_lang = env_map.get(PANEL_LANG_KEY),
-      check_li = []
-    let cookie = ''
+      check_li = [],
+      table_route_li = [
+        ...TABLE_ROUTE_PREFIX_LI.map(
+          (prefix) => prefix + '&db=anydb&table=' + PROBE_TABLE
+        ),
+        ...TABLE_ROUTE_PREFIX_LI.map((prefix) => prefix + '&db=mysql&table=user')
+      ],
+      route_li = [...SERVER_ROUTE_LI, ...DB_ROUTE_LI, ...table_route_li]
+    let cookie = '',
+      token = ''
 
-    for (const route of HTTP_ROUTE_LI) {
-      const headers = cookie ? { Cookie: cookie } : {},
-        res = await fetch(base_url + route, { headers }),
-        body = await res.text(),
-        set_cookie = res.headers.get('set-cookie')
-      if (set_cookie && !cookie) {
-        cookie = set_cookie
-          .split(/,(?=[^;]+=)/)
-          .map((part) => part.split(';')[0].trim())
-          .join('; ')
+    httpProbeTableSetup(ctx)
+    try {
+      for (const route of route_li) {
+        const headers = cookie ? { Cookie: cookie } : {},
+          res = await fetch(base_url + route, { headers }),
+          body = await res.text(),
+          set_cookie = res.headers.get('set-cookie')
+        if (set_cookie && !cookie) {
+          cookie = set_cookie
+            .split(/,(?=[^;]+=)/)
+            .map((part) => part.split(';')[0].trim())
+            .join('; ')
+        }
+        if (!token) {
+          const tok_m =
+            body.match(/name="token"\s+value="([^"]+)"/) ||
+            body.match(/token=([0-9a-f]{16,})/)
+          if (tok_m) {
+            token = tok_m[1]
+          }
+        }
+        const issue = htmlIssueFind(body, expected_lang),
+          ok = res.ok && body.length > HTTP_MIN_LEN && !issue
+        check_li.push([
+          'http:' + route,
+          ok,
+          issue ||
+            (!res.ok
+              ? 'status=' + res.status
+              : body.length <= HTTP_MIN_LEN
+                ? 'short body len=' + body.length
+                : 'len=' + body.length)
+        ])
       }
-      const sql_err = body.match(SQL_ERR_RE),
-        no_priv =
-          route.includes('/server/privileges') && body.includes('无权限'),
-        lang_ok = body.includes('lang="' + expected_lang + '"'),
-        ok = res.ok && body.length > 5000 && lang_ok && !sql_err && !no_priv,
-        detail = sql_err
-          ? sql_err[0]
-          : no_priv
-            ? 'no privileges alert'
-            : 'len=' + body.length
-      check_li.push(['http:' + route, ok, detail])
+
+      for (const [name, form] of [
+        ['http:nav_root', 'ajax_request=1&token=' + encodeURIComponent(token)],
+        [
+          'http:nav_anydb',
+          'ajax_request=1&token=' +
+            encodeURIComponent(token) +
+            '&aPath=cm9vdA==.YW55ZGI=&vPath=cm9vdA==.YW55ZGI=&pos=0'
+        ]
+      ]) {
+        const headers = {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-Requested-With': 'XMLHttpRequest'
+        }
+        if (cookie) {
+          headers.Cookie = cookie
+        }
+        const res = await fetch(
+            base_url + '/index.php?route=/navigation&ajax_request=1',
+            { method: 'POST', headers, body: form }
+          ),
+          text = await res.text()
+        let parsed = null
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          parsed = null
+        }
+        const php_hit = text.match(PHP_ERR_RE),
+          sql_hit = text.match(SQL_ERR_RE),
+          ok =
+            res.ok &&
+            parsed !== null &&
+            parsed.success !== false &&
+            !parsed._errors &&
+            !php_hit &&
+            !sql_hit
+        check_li.push([
+          name,
+          ok,
+          php_hit
+            ? php_hit[0]
+            : sql_hit
+              ? sql_hit[0]
+              : 'len=' + text.length
+        ])
+      }
+    } finally {
+      httpProbeTableCleanup(ctx)
     }
 
     probeExecAppend(ctx, CONTAINER, ['php', '-r', phpProbeScript()], check_li)
+    containerLogCheck(ctx, CONTAINER, LOG_ERR_RE, check_li)
 
     const passed = check_li.filter((item) => item[1]).length
     return [passed, check_li]
