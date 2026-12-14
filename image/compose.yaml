@@ -1,6 +1,6 @@
 services:
   pd:
-    image: anydb/pd:master-9bb55e9acb1e
+    image: anydb/pd:master-9bb55e9acb1e-nextgen
     build:
       context: ./pd
       args:
@@ -14,9 +14,9 @@ services:
         REVISION: f259d419080a9982b96abfb49472dee9914144e2
         VERSION: v9.0.0-beta.2
   tidb:
-    image: anydb/tidb:master-832275027ff7
+    image: anydb/tidb:master-832275027ff7-nextgen
     build:
       context: ./tidb
       args:
         REVISION: 832275027ff7d722eaab1858291ec5e5b7f3045e
-        VERSION: v9.0.0-beta.2
+        VERSION: v26.12.0
