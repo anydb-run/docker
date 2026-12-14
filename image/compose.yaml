@@ -1,0 +1,15 @@
+services:
+  pd:
+    image: anydb/pd:v9.0.0-beta.2.pre-c546b9c
+    build:
+      context: ./pd
+      args:
+        REVISION: c546b9c4141dc12ab71fb2323bda52f73b1f7716
+        VERSION: v9.0.0-beta.2.pre
+  tikv:
+    image: anydb/tikv:v9.0.0-beta.2.pre-423f4d2
+    build:
+      context: ./tikv
+      args:
+        REVISION: 423f4d2cc66d02fe080fd41e1d21c508379bf033
+        VERSION: v9.0.0-beta.2.pre
