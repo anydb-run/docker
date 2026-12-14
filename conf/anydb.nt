@@ -13,7 +13,7 @@ pg:
   plain_listen: 0.0.0.0:5432
 
 mariadb:
-  enabled: true
+  enabled: false
   plain_listen: 0.0.0.0:3306
 
 oracle:
