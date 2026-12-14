@@ -31,6 +31,9 @@ for name in "${target_li[@]}"; do
   fi
   if ! "$push"; then
     arg_li+=(--set "$name.tags=anydb/$name:local")
+  elif [[ $name == pd || $name == tikv ]]; then
+    # Publish both tags from the same multi-platform index.
+    arg_li+=(--set "$name.tags+=anydb/$name:latest")
   fi
 done
 if "$push"; then
