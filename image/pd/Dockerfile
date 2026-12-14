@@ -14,11 +14,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM debian:bookworm-slim
 ARG REVISION
-ARG VERSION
 LABEL org.opencontainers.image.source="https://github.com/tikv/pd" \
-      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=${VERSION}
+      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /pd-server /pd-server
-RUN /pd-server --version | grep -F "${REVISION}"
+RUN /pd-server --version | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$"
 EXPOSE 2379 2380
 ENTRYPOINT ["/pd-server"]
