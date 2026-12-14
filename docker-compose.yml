@@ -1,8 +1,8 @@
 # Minimal AnyDB cluster: single-node PD 9 + TiKV 9 (API v2) + AnyDB (PG / MariaDB / Valkey).
-# Host bind mounts `./data/storage-v9-pre2/pd` and `./data/storage-v9-pre2/tikv` persist cluster state outside containers.
+# Host bind mounts `./data/storage-master/pd` and `./data/storage-master/tikv` persist cluster state outside containers.
 #
 # Start with `./up.js` (generates strong random `.env` secrets) or directly with:
-#   mkdir -p data/storage-v9-pre2/pd data/storage-v9-pre2/tikv
+#   mkdir -p data/storage-master/pd data/storage-master/tikv
 #   docker compose up -d
 
 name: anydb
@@ -27,7 +27,7 @@ services:
       - --config=/pd.toml
     volumes:
       - ./conf/pd.toml:/pd.toml:ro
-      - ./data/storage-v9-pre2/pd:/pd-data
+      - ./data/storage-master/pd:/pd-data
     healthcheck:
       test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:2379/health']
       interval: 5s
@@ -55,7 +55,7 @@ services:
       - --pd-endpoints=pd:2379
     volumes:
       - ./conf/tikv.toml:/tikv.toml:ro
-      - ./data/storage-v9-pre2/tikv:/tikv-data
+      - ./data/storage-master/tikv:/tikv-data
     healthcheck:
       test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:20180/status']
       interval: 5s

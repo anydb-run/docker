@@ -1,15 +1,21 @@
 services:
   pd:
-    image: anydb/pd:v9.0.0-beta.2.pre-c546b9c
+    image: anydb/pd:master-9bb55e9acb1e
     build:
       context: ./pd
       args:
-        REVISION: c546b9c4141dc12ab71fb2323bda52f73b1f7716
-        VERSION: v9.0.0-beta.2.pre
+        REVISION: 9bb55e9acb1ec70bb748d7e6d68b8dc487636ecf
+        VERSION: v9.0.0-beta.2
   tikv:
-    image: anydb/tikv:v9.0.0-beta.2.pre-423f4d2
+    image: anydb/tikv:master-f259d419080a
     build:
       context: ./tikv
       args:
-        REVISION: 423f4d2cc66d02fe080fd41e1d21c508379bf033
-        VERSION: v9.0.0-beta.2.pre
+        REVISION: f259d419080a9982b96abfb49472dee9914144e2
+        VERSION: v9.0.0-beta.2
+  tidb:
+    image: anydb/tidb:master-832275027ff7
+    build:
+      context: ./tidb
+      args:
+        REVISION: 832275027ff7d722eaab1858291ec5e5b7f3045e
