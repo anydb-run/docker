@@ -1,20 +1,47 @@
-# TiKV 9 configuration for Docker Compose demo and dev (API v2 required by anydbd).
-
+# Use fresh PD and TiKV data directories for the tablet engine.
 [storage]
+engine = "partitioned-raft-kv"
 api-version = 2
 enable-ttl = true
 reserve-space = "0MB"
+# Respond after Raft commit for successful async commit and 1PC prewrites.
+enable-async-apply-prewrite = true
 
-# The in-memory engine is incompatible with API v2.
-[in-memory-engine]
-enable = false
+[memory]
+enable-heap-profiling = false
 
-[cdc]
-min-ts-interval = "50ms"
+[readpool.unified]
+auto-adjust-pool-size = true
 
-[coprocessor]
-region-split-size = "96MiB"
-region-split-keys = 960_000
+[quota]
+enable-auto-tune = true
 
 [resource-control]
 enabled = true
+enable-fair-scheduling = true
+
+[raftstore]
+adaptive-batch-enabled = true
+
+[coprocessor]
+# Keep the engine's large Region size and track smaller ranges within each Region.
+enable-region-bucket = true
+
+# Use format 5 filters and warm the cache on flush, not on compaction.
+[rocksdb.defaultcf]
+format-version = 5
+optimize-filters-for-memory = true
+prepopulate-block-cache = "flush-only"
+
+[rocksdb.writecf]
+format-version = 5
+optimize-filters-for-memory = true
+prepopulate-block-cache = "flush-only"
+
+[rocksdb.lockcf]
+format-version = 5
+optimize-filters-for-memory = true
+
+[cdc]
+min-ts-interval = "50ms"
+hibernate-regions-compatible = false
