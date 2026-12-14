@@ -16,7 +16,7 @@ const main = async () => {
     env_map = await clusterBoot(
       'AnyDB Minimal Cluster',
       [COMPOSE_BASE],
-      ['storage-v9-pre2/pd', 'storage-v9-pre2/tikv'],
+      [],
       arg_li[ARG_CTX],
       arg_li[ARG_PULL]
     )

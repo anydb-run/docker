@@ -3,15 +3,16 @@
 #
 # Start with `./up.js` (generates strong random `.env` secrets) or directly with:
 #   mkdir -p data/storage-master/pd data/storage-master/tikv
-#   docker compose up -d
+#   STORAGE_USER="$(id -u):$(id -g)" docker compose up -d
 
 name: anydb
 
 services:
   pd:
     extends:
-      file: ./image/compose.yaml
+      file: ./image/release.yaml
       service: pd
+    user: "${STORAGE_USER:-65532:65532}"
     container_name: anydb-pd
     restart: unless-stopped
     networks:
@@ -37,8 +38,9 @@ services:
 
   tikv:
     extends:
-      file: ./image/compose.yaml
+      file: ./image/release.yaml
       service: tikv
+    user: "${STORAGE_USER:-65532:65532}"
     container_name: anydb-tikv
     restart: unless-stopped
     networks:

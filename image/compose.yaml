@@ -1,20 +1,28 @@
 services:
   pd:
-    image: anydb/pd:master-9bb55e9acb1e-nextgen
+    extends:
+      file: ./release.yaml
+      service: pd
     build:
-      context: ./pd
+      context: .
+      target: pd
       args:
         REVISION: 9bb55e9acb1ec70bb748d7e6d68b8dc487636ecf
         VERSION: v9.0.0-beta.2
   tikv:
-    image: anydb/tikv:master-f259d419080a
+    extends:
+      file: ./release.yaml
+      service: tikv
     build:
-      context: ./tikv
+      context: .
+      target: tikv
       args:
         REVISION: f259d419080a9982b96abfb49472dee9914144e2
         VERSION: v9.0.0-beta.2
   tidb:
-    image: anydb/tidb:master-832275027ff7-nextgen
+    extends:
+      file: ./release.yaml
+      service: tidb
     build:
       context: ./tidb
       args:

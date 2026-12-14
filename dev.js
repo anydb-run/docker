@@ -34,7 +34,7 @@ const main = async () => {
     env_map = await clusterBoot(
       'AnyDB Local Dev Cluster',
       [COMPOSE_BASE, COMPOSE_PANEL],
-      ['storage-v9-pre2/pd', 'storage-v9-pre2/tikv', ...panelDirLi(panel_li)],
+      panelDirLi(panel_li),
       ctx,
       arg_li[ARG_PULL],
       arg_li[ARG_LANG],
