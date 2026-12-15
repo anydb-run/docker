@@ -18,8 +18,8 @@ ARG VERSION
 ARG JOBS=4
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang cmake libclang-dev liburing-dev patch protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
-ADD --checksum=sha256:63ae6c2d73f823f4371c00ff231117d60f34fbc097463dcfdffeefaf37bb6b78 https://codeload.github.com/3tieto/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
+    clang cmake libclang-dev liburing-dev protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:0222bd90462f09e646dd853baba3f45b569f85f22cde763095022b99591b84a0 https://codeload.github.com/3tieto/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz && \
     rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rust-src && \
     rustup override set "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
@@ -27,13 +27,13 @@ ENV TIKV_BUILD_GIT_HASH=${REVISION} TIKV_BUILD_GIT_TAG=${VERSION}-master-${REVIS
     CARGO_BUILD_JOBS=${JOBS} CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_PROFILE_RELEASE_DEBUG=0
 
 ARG TARGETARCH
-COPY io/*.patch io/anydb_io.h io/smoke.cc io/prepare.sh io/native.sh /io/
+COPY io/smoke.cc io/native.sh /io/
 RUN --mount=type=cache,id=tikv-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=tikv-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=tikv-io-61bf319-${TARGETARCH},target=/src/target,sharing=locked \
-    bash /io/prepare.sh && cp Cargo.lock /tmp/Cargo.lock && \
+    --mount=type=cache,id=tikv-io-${REVISION}-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')" && cp Cargo.lock /tmp/Cargo.lock && \
     if [ "$TARGETARCH" = arm64 ]; then export ROCKSDB_SYS_SSE=0; fi && \
-    ROCKSDB_SYS_STATIC=1 make release && cmp Cargo.lock /tmp/Cargo.lock && \
+    TIKV_BUILD_IO_URING=1 ROCKSDB_SYS_STATIC=1 make release && cmp Cargo.lock /tmp/Cargo.lock && \
     bash /io/native.sh && \
     strip -o /tikv-server target/release/tikv-server
 
@@ -85,7 +85,7 @@ ENTRYPOINT ["/pd-server"]
 FROM runtime AS tikv
 ARG REVISION
 LABEL org.opencontainers.image.source="https://github.com/3tieto/tikv" \
-      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io2
+      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}
 COPY --from=tikv-check --chmod=0755 /tikv-server /tikv-server
 WORKDIR /tikv-data
 RUN ["/tikv-server", "--version"]

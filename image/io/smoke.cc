@@ -1,5 +1,4 @@
 // Validate the pinned storage library without touching a TiKV data directory.
-#include "anydb_io.h"
 #include <rocksdb/db.h>
 #include <rocksdb/file_system.h>
 #include <rocksdb/statistics.h>
@@ -54,34 +53,21 @@ static void Verify(DB& db, const ReadOptions& read) {
   }
   Check(it->status());
 }
-static void VerifyInterruptedWait() {
-  io_uring_cqe completion{};
-  int waits = 0;
-  int polls = 0;
-  auto wait = [&](io_uring*, io_uring_cqe**) {
-    return ++waits == 1 ? -EINTR : -EIO;
-  };
-  auto peek = [&](io_uring*, io_uring_cqe** cqe) {
-    if (++polls == 1) return -EAGAIN;
-    *cqe = &completion;
-    return 0;
-  };
-  Require(anydb_io::DrainOne(nullptr, wait, peek) == &completion &&
-              waits == 2 && polls == 2,
-          "returned before the pending read completed");
-}
+extern "C" bool RocksDbIOUringEnable();
 
 static void VerifyMultiRead(const std::string& path) {
   auto filesystem = FileSystem::Default();
   int64_t ops = 0;
   filesystem->SupportedOps(ops);
-  Require(!(ops & (1 << FSSupportedOps::kAsyncIO)), "unsafe iterator async I/O");
+  Require(bool(ops & (1 << FSSupportedOps::kAsyncIO)) == RocksDbIOUringEnable(),
+          "RocksDB did not honor the io_uring hook");
+  Require(!ReadOptions().async_io, "iterator async I/O enabled by default");
   std::string bytes(1024, 0);
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = char(i % 251);
   std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size());
   std::unique_ptr<FSRandomAccessFile> file;
   Check(filesystem->NewRandomAccessFile(path, {}, &file, nullptr));
-  // Cover the single-read shortcut and a batch larger than the ring.
+  // Cover a single read and a batch larger than the ring.
   for (size_t count : {1, 2, 257}) {
     std::array<FSReadRequest, 257> req{};
     std::array<char, 257> result{};
@@ -140,7 +126,6 @@ int main() {
   Options opt;
   opt.create_if_missing = true;
   opt.compression = kNoCompression;
-  VerifyInterruptedWait();
   VerifyMultiRead(std::string(root) + "/batch");
   // Integrated BlobDB is intentionally confined to this standalone DB.
   opt.enable_blob_files = true;
@@ -203,5 +188,5 @@ int main() {
   opt.enable_blob_garbage_collection = false;
   Verify(*Open(opt, copy), read);
   fs::remove_all(root);
-  std::puts("Interrupted wait, batch reads, Blob threshold, snapshot, checkpoint, compaction and restart passed");
+  std::puts("Batch reads, Blob threshold, snapshot, checkpoint, compaction and restart passed");
 }

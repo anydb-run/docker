@@ -10,12 +10,12 @@ services:
         REVISION: 9bb55e9acb1ec70bb748d7e6d68b8dc487636ecf
         VERSION: v9.0.0-beta.2
   tikv:
-    image: anydb/tikv:master-355457c977ed-io2
+    image: anydb/tikv:master-f1e4804622c5
     build:
       context: .
       target: tikv
       args:
-        REVISION: "355457c977ed7e65f87139b0bebf2390a3da093c"
+        REVISION: "f1e4804622c548ae8b6fe0349659bd684fadc6f7"
         VERSION: v9.0.0-beta.2
   tidb:
     extends:
