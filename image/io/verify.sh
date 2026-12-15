@@ -15,6 +15,10 @@ case "$ANYDB_TIKV_IO_URING$ANYDB_TIKV_SCAN_READAHEAD" in
   00|01|10|11) ;;
   *) exit 2 ;;
 esac
+case "${REQUIRE_IO_URING:-0}:$ANYDB_TIKV_IO_URING" in
+  0:*|1:1) ;;
+  *) echo 'REQUIRE_IO_URING must be 0 or 1 and requires the probe when set' >&2; exit 2 ;;
+esac
 docker image inspect --platform "$TIKV_TEST_PLATFORM" "$image" >/dev/null
 work=$(mktemp -d /tmp/anydb-io-test.XXXXXXXX)
 project=$(basename "$work" | tr '[:upper:]' '[:lower:]' | tr . -)
@@ -27,7 +31,8 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap 'cleanup $?' EXIT
-mkdir -p "$work"/{image,conf,data/pd,data/tikv}
+mkdir -p "$work"/{image,conf,seccomp,data/pd,data/tikv}
+cp seccomp/tikv.json "$work/seccomp/"
 cp conf/{pd.toml,anydb.nt} "$work/conf/"
 cp image/release.yaml "$work/image/"
 # Drop fixed container names and host ports so this can run alongside a live deployment.
@@ -123,6 +128,14 @@ compose exec -T anydb /usr/local/bin/anydb --pd http://pd:2379 --host 127.0.0.1 
 compose logs tikv > "$work/tikv.log"
 if [[ $ANYDB_TIKV_IO_URING == 1 ]]; then
   grep -E 'TiKV io_uring probe: (enabled|synchronous fallback)' "$work/tikv.log"
+  if [[ ${REQUIRE_IO_URING:-0} == 1 ]]; then
+    # The same container must probe successfully before and after restart.
+    if [[ $(grep -c 'TiKV io_uring probe: enabled (rc=0)' "$work/tikv.log") != 2 ]] ||
+       grep -q 'TiKV io_uring probe: synchronous fallback' "$work/tikv.log"; then
+      echo 'Expected io_uring on both TiKV starts' >&2
+      exit 1
+    fi
+  fi
 elif grep -q 'TiKV io_uring probe:' "$work/tikv.log"; then
   echo 'Unexpected io_uring probe while disabled' >&2
   exit 1
