@@ -19,7 +19,7 @@ ARG JOBS=4
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang cmake libclang-dev liburing-dev patch protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
-ADD --checksum=sha256:d505be152abfafac4afd2f1dfbe1c3b461fac26e7743712e659e5209eed57ccc https://codeload.github.com/tikv/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
+ADD --checksum=sha256:63ae6c2d73f823f4371c00ff231117d60f34fbc097463dcfdffeefaf37bb6b78 https://codeload.github.com/3tieto/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz && \
     rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rust-src && \
     rustup override set "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
@@ -30,11 +30,9 @@ ARG TARGETARCH
 COPY io/*.patch io/anydb_io.h io/smoke.cc io/prepare.sh io/native.sh /io/
 RUN --mount=type=cache,id=tikv-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=tikv-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=tikv-io-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')" && \
+    --mount=type=cache,id=tikv-io-61bf319-${TARGETARCH},target=/src/target,sharing=locked \
     bash /io/prepare.sh && cp Cargo.lock /tmp/Cargo.lock && \
     if [ "$TARGETARCH" = arm64 ]; then export ROCKSDB_SYS_SSE=0; fi && \
-    export RUSTFLAGS="-L native=$(dirname "$(cc -print-file-name=liburing.a)")" && \
     ROCKSDB_SYS_STATIC=1 make release && cmp Cargo.lock /tmp/Cargo.lock && \
     bash /io/native.sh && \
     strip -o /tikv-server target/release/tikv-server
@@ -62,7 +60,7 @@ RUN version="$(/pd-server --version)" && \
 FROM tool AS tikv-check
 ARG REVISION
 COPY --from=tikv-build /tikv-server /tikv-server
-# The unpatched and patched binaries share an upstream commit.
+# Verify downstream features when reusing a published binary.
 RUN version="$(/tikv-server --version)" && \
     echo "$version" | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$" && \
     echo "$version" | grep -E "^Profile:[[:space:]]+release$" && \
@@ -86,8 +84,8 @@ ENTRYPOINT ["/pd-server"]
 
 FROM runtime AS tikv
 ARG REVISION
-LABEL org.opencontainers.image.source="https://github.com/tikv/tikv" \
-      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io1
+LABEL org.opencontainers.image.source="https://github.com/3tieto/tikv" \
+      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io2
 COPY --from=tikv-check --chmod=0755 /tikv-server /tikv-server
 WORKDIR /tikv-data
 RUN ["/tikv-server", "--version"]

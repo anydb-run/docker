@@ -26,7 +26,7 @@ for name in "${target_li[@]}"; do
       echo 'TiDB requires a source build' >&2
       exit 1
     fi
-    image=$(docker compose -f release.yaml config --images "$name")
+    image=$(docker compose -f compose.yaml config --images "$name")
     arg_li+=(--set "$name.contexts.$name-build=docker-image://$image")
   fi
   if ! "$push"; then
