@@ -30,11 +30,9 @@ ARG TARGETARCH
 COPY io/*.patch io/anydb_io.h io/smoke.cc io/prepare.sh io/native.sh /io/
 RUN --mount=type=cache,id=tikv-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=tikv-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=tikv-io-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')" && \
+    --mount=type=cache,id=tikv-io-61bf319-${TARGETARCH},target=/src/target,sharing=locked \
     bash /io/prepare.sh && cp Cargo.lock /tmp/Cargo.lock && \
     if [ "$TARGETARCH" = arm64 ]; then export ROCKSDB_SYS_SSE=0; fi && \
-    export RUSTFLAGS="-L native=$(dirname "$(cc -print-file-name=liburing.a)")" && \
     ROCKSDB_SYS_STATIC=1 make release && cmp Cargo.lock /tmp/Cargo.lock && \
     bash /io/native.sh && \
     strip -o /tikv-server target/release/tikv-server
@@ -87,7 +85,7 @@ ENTRYPOINT ["/pd-server"]
 FROM runtime AS tikv
 ARG REVISION
 LABEL org.opencontainers.image.source="https://github.com/tikv/tikv" \
-      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io1
+      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io2
 COPY --from=tikv-check --chmod=0755 /tikv-server /tikv-server
 WORKDIR /tikv-data
 RUN ["/tikv-server", "--version"]
