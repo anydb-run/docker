@@ -42,6 +42,9 @@ services:
       service: tikv
     user: "${STORAGE_USER:-65532:65532}"
     container_name: anydb-tikv
+    environment:
+      - ANYDB_TIKV_IO_URING
+      - ANYDB_TIKV_SCAN_READAHEAD
     restart: unless-stopped
     networks:
       - anydb-net

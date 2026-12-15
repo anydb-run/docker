@@ -18,21 +18,26 @@ ARG VERSION
 ARG JOBS=4
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    clang cmake libclang-dev protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
+    clang cmake libclang-dev liburing-dev patch protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
 ADD --checksum=sha256:d505be152abfafac4afd2f1dfbe1c3b461fac26e7743712e659e5209eed57ccc https://codeload.github.com/tikv/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz && \
     rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rust-src && \
     rustup override set "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
 ENV TIKV_BUILD_GIT_HASH=${REVISION} TIKV_BUILD_GIT_TAG=${VERSION}-master-${REVISION} TIKV_BUILD_GIT_BRANCH=master \
     CARGO_BUILD_JOBS=${JOBS} CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_PROFILE_RELEASE_DEBUG=0
+
 ARG TARGETARCH
+COPY io/*.patch io/anydb_io.h io/smoke.cc io/prepare.sh io/native.sh /io/
 RUN --mount=type=cache,id=tikv-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=tikv-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=tikv-${TARGETARCH},target=/src/target,sharing=locked \
-    cp Cargo.lock /tmp/Cargo.lock && \
+    --mount=type=cache,id=tikv-io-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')" && \
+    bash /io/prepare.sh && cp Cargo.lock /tmp/Cargo.lock && \
     if [ "$TARGETARCH" = arm64 ]; then export ROCKSDB_SYS_SSE=0; fi && \
-    ROCKSDB_SYS_STATIC=1 make release && \
-    cmp Cargo.lock /tmp/Cargo.lock && strip -o /tikv-server target/release/tikv-server
+    export RUSTFLAGS="-L native=$(dirname "$(cc -print-file-name=liburing.a)")" && \
+    ROCKSDB_SYS_STATIC=1 make release && cmp Cargo.lock /tmp/Cargo.lock && \
+    bash /io/native.sh && \
+    strip -o /tikv-server target/release/tikv-server
 
 # Keep the existing exec-form HTTP health checks usable across releases.
 FROM gcr.io/distroless/cc-debian13:nonroot AS base
@@ -57,7 +62,12 @@ RUN version="$(/pd-server --version)" && \
 FROM tool AS tikv-check
 ARG REVISION
 COPY --from=tikv-build /tikv-server /tikv-server
-RUN /tikv-server --version | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$"
+# The unpatched and patched binaries share an upstream commit.
+RUN version="$(/tikv-server --version)" && \
+    echo "$version" | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$" && \
+    echo "$version" | grep -E "^Profile:[[:space:]]+release$" && \
+    grep -aqF 'ANYDB_TIKV_SCAN_READAHEAD' /tikv-server && \
+    grep -aqF 'ANYDB_TIKV_IO_URING' /tikv-server
 
 FROM base AS runtime
 COPY --from=tool /out/ /
@@ -77,7 +87,7 @@ ENTRYPOINT ["/pd-server"]
 FROM runtime AS tikv
 ARG REVISION
 LABEL org.opencontainers.image.source="https://github.com/tikv/tikv" \
-      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}
+      org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-io1
 COPY --from=tikv-check --chmod=0755 /tikv-server /tikv-server
 WORKDIR /tikv-data
 RUN ["/tikv-server", "--version"]

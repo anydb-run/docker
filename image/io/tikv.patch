@@ -1,0 +1,21 @@
+--- a/components/engine_rocks/src/options.rs
++++ b/components/engine_rocks/src/options.rs
+@@ -74,8 +74,16 @@
+     } else if iter_opts.prefix_same_as_start() {
+         opts.set_prefix_same_as_start(true);
+     }
+-    // TODO: enable it.
+-    opts.set_adaptive_readahead(false);
++    // Carry read-ahead across files only for uncached, non-prefix scans.
++    static SCAN_READAHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var("ANYDB_TIKV_SCAN_READAHEAD").as_deref() == Ok("1")
++    });
++    opts.set_adaptive_readahead(
++        iter_opts.total_order_seek_used()
++            && !iter_opts.prefix_same_as_start()
++            && !iter_opts.fill_cache()
++            && *SCAN_READAHEAD,
++    );
+
+     if iter_opts.hint_min_ts().is_some() || iter_opts.hint_max_ts().is_some() {
+         opts.set_table_filter(TsFilter::new(
