@@ -140,6 +140,13 @@ const CONTAINER = 'anydb-pgadmin',
       '            tbl_prop_sql = env.get_template("tables/sql/default/properties.sql").render(did=did, scid=pub_oid, tid=toid, datlastsysoid=0)',
       '            tbl_props = cur.execute(tbl_prop_sql).fetchall()',
       '            add("tpl:table_properties", len(tbl_props) == 1, "rows=" + str(len(tbl_props)))',
+      '            acl_sql = env.get_template("tables/sql/default/acl.sql").render(scid=pub_oid, tid=toid)',
+      '            acl_empty = cur.execute(acl_sql).fetchall()',
+      '            add("tpl:table_acl_empty", len(acl_empty) == 0, "rows=" + str(len(acl_empty)))',
+      '            cur.execute("GRANT SELECT ON _anydb_pgadmin_probe TO PUBLIC")',
+      '            cur.execute("GRANT INSERT, UPDATE ON _anydb_pgadmin_probe TO anydb WITH GRANT OPTION")',
+      '            acl_granted = cur.execute(acl_sql).fetchall()',
+      '            add("tpl:table_acl_granted", len(acl_granted) == 2 and {row[1] for row in acl_granted} == {"PUBLIC", "anydb"}, repr(acl_granted))',
       '            cur.execute("DROP TABLE IF EXISTS _anydb_pgadmin_probe")',
       '            conn.commit()',
       '        except Exception as err:',
@@ -384,10 +391,6 @@ export const langResolve = (override = '') =>
             tid ? 'tid=' + tid : 'table missing from /browser/table/nodes'
           ])
           if (tid) {
-            // Skip /browser/table/{properties,sql,select_sql}: those call _formatter ->
-            // tables/sql/default/acl.sql using composite (d).grantee on aclexplode(relacl),
-            // which awaits full composite-record / target-list SRF support in AnyDB;
-            // tables/sql/default/properties.sql is verified directly via tpl:table_properties.
             for (const path of [
               '/browser/table/children/1/1/' + did + '/' + scid + '/' + tid,
               '/browser/column/nodes/1/1/' + did + '/' + scid + '/' + tid + '/',
@@ -410,6 +413,27 @@ export const langResolve = (override = '') =>
                 'http:' + path,
                 clean,
                 clean ? 'status=' + st : 'status=' + st + ' err=' + (data?.errormsg || '')
+              ])
+            }
+            const table_route_li = [
+              ['properties', ''],
+              ['sql', 'CREATE TABLE'],
+              ['select_sql', 'SELECT']
+            ]
+            for (const [route, keyword] of table_route_li) {
+              const path = '/browser/table/' + route + '/1/1/' + did + '/' + scid + '/' + tid,
+                [ok, st, data, text] = await pgHttpJson(base_url, path, cookie, csrf),
+                clean = ok && (data === null || typeof data !== 'object' || data.success !== 0),
+                has_keyword =
+                  clean &&
+                  text.includes(HTTP_PROBE_TABLE) &&
+                  (keyword === '' || text.includes(keyword))
+              check_li.push([
+                'http:' + path,
+                has_keyword,
+                has_keyword
+                  ? 'status=' + st + ' keyword=' + (keyword || 'probe_table')
+                  : 'status=' + st + ' err=' + (data?.errormsg || 'missing keyword')
               ])
             }
           }
