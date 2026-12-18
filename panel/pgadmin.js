@@ -416,13 +416,26 @@ export const langResolve = (override = '') =>
               ])
             }
             const table_route_li = [
-              ['properties', ''],
-              ['sql', 'CREATE TABLE'],
-              ['select_sql', 'SELECT']
+              [
+                '/browser/table/obj/1/1/' + did + '/' + scid + '/' + tid,
+                ''
+              ],
+              [
+                '/browser/table/sql/1/1/' + did + '/' + scid + '/' + tid,
+                'CREATE TABLE'
+              ],
+              [
+                '/browser/table/select_sql/1/1/' + did + '/' + scid + '/' + tid,
+                'SELECT'
+              ]
             ]
-            for (const [route, keyword] of table_route_li) {
-              const path = '/browser/table/' + route + '/1/1/' + did + '/' + scid + '/' + tid,
-                [ok, st, data, text] = await pgHttpJson(base_url, path, cookie, csrf),
+            for (const [path, keyword] of table_route_li) {
+              const [ok, st, data, text] = await pgHttpJson(
+                  base_url,
+                  path,
+                  cookie,
+                  csrf
+                ),
                 clean = ok && (data === null || typeof data !== 'object' || data.success !== 0),
                 has_keyword =
                   clean &&
