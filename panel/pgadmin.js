@@ -46,13 +46,13 @@ const CONTAINER = 'anydb-pgadmin',
       return [res.ok, res.status, null, text]
     }
   },
-  pgTempTableSql = (pg_pass, sql) =>
+  pgTempTableSql = (pg_pass, sql_li) =>
     [
       'import psycopg',
       'with psycopg.connect(host="anydb", port=5432, user="anydb", password=' +
         JSON.stringify(pg_pass) +
         ', dbname="anydb") as conn:',
-      '    conn.execute(' + JSON.stringify(sql) + ')',
+      ...sql_li.map((sql) => '    conn.execute(' + JSON.stringify(sql) + ')'),
       '    conn.commit()'
     ].join('\n'),
   SERVERS_JSON = JSON.stringify(
@@ -263,14 +263,12 @@ export const langResolve = (override = '') =>
       '-W',
       'ignore::SyntaxWarning',
       '-c',
-      pgTempTableSql(
-        pg_pass,
-        'DROP TABLE IF EXISTS public.' +
+      pgTempTableSql(pg_pass, [
+        'DROP TABLE IF EXISTS public.' + HTTP_PROBE_TABLE,
+        'CREATE TABLE public.' +
           HTTP_PROBE_TABLE +
-          '; CREATE TABLE public.' +
-          HTTP_PROBE_TABLE +
-          ' (id INT PRIMARY KEY, note TEXT);'
-      )
+          ' (id INT PRIMARY KEY, note TEXT)'
+      ])
     ])
     check_li.push([
       'http:probe_table_setup',
@@ -465,7 +463,7 @@ export const langResolve = (override = '') =>
         '-W',
         'ignore::SyntaxWarning',
         '-c',
-        pgTempTableSql(pg_pass, 'DROP TABLE IF EXISTS public.' + HTTP_PROBE_TABLE)
+        pgTempTableSql(pg_pass, ['DROP TABLE IF EXISTS public.' + HTTP_PROBE_TABLE])
       ])
     }
 
