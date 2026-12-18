@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { ARG_CLEAN, ARG_CTX, MODE_DOWN, argParse } from './lib/arg.js'
 import { CMD_CODE, CMD_ERR, cmdCapture } from './lib/cmd.js'
-import { composeDown, dockerCapture, dockerCheck } from './lib/docker.js'
+import { composeDown, dockerCheck, dockerCmd } from './lib/docker.js'
 import { COMPOSE_BASE, COMPOSE_PANEL, DATA_DIR, ROOT_DIR } from './lib/path.js'
 
 const HELPER_IMAGE_LI = [
@@ -27,30 +27,33 @@ const dataRemove = async (ctx) => {
   }
   for (const image of HELPER_IMAGE_LI) {
     const res = cmdCapture([
-      ...dockerCapture(ctx, [
-        'run',
-        '--rm',
-        '--user',
-        '0:0',
-        '--entrypoint',
-        '/bin/rm',
-        '-v',
-        ROOT_DIR + ':/work',
-        image,
-        '-rf',
-        '/work/data'
-      ])
+      ...dockerCmd(ctx),
+      'run',
+      '--rm',
+      '--user',
+      '0:0',
+      '--entrypoint',
+      '/bin/rm',
+      '-v',
+      ROOT_DIR + ':/work',
+      image,
+      '-rf',
+      '/work/data'
     ])
     if (res[CMD_CODE] === 0) {
       return
     }
   }
-  const res = cmdCapture(['sudo', '-n', 'rm', '-rf', DATA_DIR])
-  if (res[CMD_CODE] !== 0) {
+  if (Bun.which('sudo')) {
+    const res = cmdCapture(['sudo', '-n', 'rm', '-rf', DATA_DIR])
+    if (res[CMD_CODE] === 0) {
+      return
+    }
     throw new Error(
       'failed to remove ./data: ' + (res[CMD_ERR].trim() || 'permission denied')
     )
   }
+  throw new Error('failed to remove ./data: permission denied')
 }
 
 const main = async () => {
