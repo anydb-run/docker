@@ -258,7 +258,7 @@ export const langResolve = (override = '') =>
       'csrf_len=' + csrf.length
     ])
 
-    execCapture(ctx, CONTAINER, [
+    const [setup_code, setup_out, setup_err] = execCapture(ctx, CONTAINER, [
       '/venv/bin/python3',
       '-W',
       'ignore::SyntaxWarning',
@@ -271,6 +271,13 @@ export const langResolve = (override = '') =>
           HTTP_PROBE_TABLE +
           ' (id INT PRIMARY KEY, note TEXT);'
       )
+    ])
+    check_li.push([
+      'http:probe_table_setup',
+      setup_code === 0,
+      setup_code === 0
+        ? 'ok'
+        : `code=${setup_code} err=${(setup_err || setup_out).trim()}`
     ])
     try {
       const [c_ok, c_st, c_json] = await pgHttpJson(
