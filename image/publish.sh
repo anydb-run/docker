@@ -2,8 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Detect host native platform so local builds never fall back to QEMU emulation.
+case "$(uname -m)" in
+  x86_64|amd64) native_platform=linux/amd64 ;;
+  aarch64|arm64) native_platform=linux/arm64 ;;
+  *) echo "Unsupported host arch: $(uname -m)" >&2; exit 2 ;;
+esac
+
 # Keep local builds distinct from the published tags used as binary inputs.
-arg_li=(-f compose.yaml --set '*.platform=linux/amd64' --set '*.platform=linux/arm64')
+arg_li=(-f compose.yaml)
 skip_build=false
 push=true
 target_li=()
@@ -15,6 +22,12 @@ for arg in "$@"; do
     *) arg_li+=("$arg") ;;
   esac
 done
+
+if "$push"; then
+  arg_li+=(--set '*.platform=linux/amd64,linux/arm64')
+else
+  arg_li+=(--set "*.platform=$native_platform")
+fi
 
 if (( ${#target_li[@]} == 0 )); then
   target_li=(pd tikv)

@@ -14,11 +14,15 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM debian:trixie-slim
 ARG REVISION
+ARG TARGETARCH
 LABEL org.opencontainers.image.source="https://github.com/pingcap/tidb" \
       org.opencontainers.image.revision=${REVISION} org.opencontainers.image.version=master-${REVISION}-nextgen
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 COPY --from=build /tidb-server /tidb-server
-RUN version="$(/tidb-server -V)" && \
+RUN case "$TARGETARCH" in amd64) want=62 ;; arm64) want=183 ;; *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac && \
+    got=$(od -An -tu2 -j18 -N2 /tidb-server | tr -d '[:space:]') && \
+    test "$got" = "$want" || { echo "tidb-server ELF e_machine=$got expected=$want for TARGETARCH=$TARGETARCH" >&2; exit 1; } && \
+    version="$(/tidb-server -V)" && \
     echo "$version" | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$" && \
     echo "$version" | grep -E "^Kernel Type:[[:space:]]+Next Generation$"
 EXPOSE 4000 10080

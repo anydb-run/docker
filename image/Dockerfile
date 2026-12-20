@@ -52,16 +52,24 @@ RUN --mount=from=base,target=/base \
 # Validate on the target architecture before dropping the shell.
 FROM tool AS pd-check
 ARG REVISION
+ARG TARGETARCH
 COPY --from=pd-build /pd-server /pd-server
-RUN version="$(/pd-server --version)" && \
+RUN case "$TARGETARCH" in amd64) want=62 ;; arm64) want=183 ;; *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac && \
+    got=$(od -An -tu2 -j18 -N2 /pd-server | tr -d '[:space:]') && \
+    test "$got" = "$want" || { echo "pd-server ELF e_machine=$got expected=$want for TARGETARCH=$TARGETARCH" >&2; exit 1; } && \
+    version="$(/pd-server --version)" && \
     echo "$version" | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$" && \
     echo "$version" | grep -E "^Kernel Type:[[:space:]]+Next Generation$"
 
 FROM tool AS tikv-check
 ARG REVISION
+ARG TARGETARCH
 COPY --from=tikv-build /tikv-server /tikv-server
 # Verify downstream features when reusing a published binary.
-RUN version="$(/tikv-server --version)" && \
+RUN case "$TARGETARCH" in amd64) want=62 ;; arm64) want=183 ;; *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac && \
+    got=$(od -An -tu2 -j18 -N2 /tikv-server | tr -d '[:space:]') && \
+    test "$got" = "$want" || { echo "tikv-server ELF e_machine=$got expected=$want for TARGETARCH=$TARGETARCH" >&2; exit 1; } && \
+    version="$(/tikv-server --version)" && \
     echo "$version" | grep -E "^Git Commit Hash:[[:space:]]+${REVISION}$" && \
     echo "$version" | grep -E "^Profile:[[:space:]]+release$" && \
     grep -aqF 'ANYDB_TIKV_SCAN_READAHEAD' /tikv-server && \
