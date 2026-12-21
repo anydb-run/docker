@@ -7,15 +7,15 @@ services:
       context: .
       target: pd
       args:
-        REVISION: 9bb55e9acb1ec70bb748d7e6d68b8dc487636ecf
+        REVISION: a7969aa55c0114ad0e965e95bc65a2141ba67c75
         VERSION: v9.0.0-beta.2
   tikv:
-    image: anydb/tikv:master-f1e4804622c5
+    image: anydb/tikv:master-23e0ad063022
     build:
       context: .
       target: tikv
       args:
-        REVISION: "f1e4804622c548ae8b6fe0349659bd684fadc6f7"
+        REVISION: "23e0ad063022e2be3dd4007af692820d458ec707"
         VERSION: v9.0.0-beta.2
   tidb:
     extends:
@@ -24,5 +24,5 @@ services:
     build:
       context: ./tidb
       args:
-        REVISION: 832275027ff7d722eaab1858291ec5e5b7f3045e
+        REVISION: e46bd211dc86377ba662c13615ede7e854d80323
         VERSION: v26.12.0

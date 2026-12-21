@@ -3,7 +3,7 @@ ARG TARGETARCH
 ARG REVISION
 ARG VERSION
 WORKDIR /src
-ADD --checksum=sha256:2b1fea4039f5b27b3ecb1125a7a04d64f43d3b43a5447f07d7f898bc71725ecc https://codeload.github.com/tikv/pd/tar.gz/${REVISION} /tmp/src.tar.gz
+ADD --checksum=sha256:6ace28bd82e40e21e50fa9cc38c1df074b94cfa82a1c61de53c005de17c5e618 https://codeload.github.com/tikv/pd/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
@@ -19,7 +19,7 @@ ARG JOBS=4
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang cmake libclang-dev liburing-dev protobuf-compiler python3 && rm -rf /var/lib/apt/lists/*
-ADD --checksum=sha256:0222bd90462f09e646dd853baba3f45b569f85f22cde763095022b99591b84a0 https://codeload.github.com/3tieto/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
+ADD --checksum=sha256:70ed94a68f023b7e7b443527a1adb5ec09cfe4a7fb056487e9ff08d45e49f566 https://codeload.github.com/3tieto/tikv/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz && \
     rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rust-src && \
     rustup override set "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"

@@ -2,7 +2,7 @@ FROM golang:1.27.3 AS build
 ARG REVISION
 ARG VERSION
 WORKDIR /src
-ADD --checksum=sha256:eb88ad300602091f42b0c62dc00bfddd646aa96ecadd0653fc51406842fc4553 https://codeload.github.com/pingcap/tidb/tar.gz/${REVISION} /tmp/src.tar.gz
+ADD --checksum=sha256:3540894aa00557dfaefdf5ecf1bd1b98dc2f91758c6c76122d73a720128e7ca5 https://codeload.github.com/pingcap/tidb/tar.gz/${REVISION} /tmp/src.tar.gz
 RUN tar xzf /tmp/src.tar.gz --strip-components=1 && rm /tmp/src.tar.gz
 # Match the PD kernel used for keyspace-level GC.
 RUN --mount=type=cache,target=/go/pkg/mod \
