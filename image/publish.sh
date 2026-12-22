@@ -38,7 +38,7 @@ verify_skip_build_image() {
   done
 }
 
-# Keep local builds distinct from the published tags used as binary inputs.
+# Build and optionally push comparison images declared in compose.yaml.
 arg_li=(-f compose.yaml)
 skip_build=false
 push=true
@@ -48,7 +48,7 @@ for arg in "$@"; do
   case "$arg" in
     --skip-build) skip_build=true ;;
     --no-push) push=false ;;
-    pd|tikv|tidb) target_li+=("$arg") ;;
+    tidb) target_li+=("$arg") ;;
     *.platform=*)
       override_platform="${arg#*.platform=}"
       arg_li+=("$arg")
@@ -70,8 +70,7 @@ else
 fi
 
 if (( ${#target_li[@]} == 0 )); then
-  target_li=(pd tikv)
-  if ! "$skip_build"; then target_li+=(tidb); fi
+  target_li=(tidb)
 fi
 for name in "${target_li[@]}"; do
   if "$skip_build"; then
@@ -85,9 +84,6 @@ for name in "${target_li[@]}"; do
   fi
   if ! "$push"; then
     arg_li+=(--set "$name.tags=anydb/$name:local")
-  elif [[ $name == pd || $name == tikv ]]; then
-    # Publish both tags from the same multi-platform index.
-    arg_li+=(--set "$name.tags+=anydb/$name:latest")
   fi
 done
 if "$push"; then

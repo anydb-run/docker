@@ -1,22 +1,4 @@
 services:
-  pd:
-    extends:
-      file: ./release.yaml
-      service: pd
-    build:
-      context: .
-      target: pd
-      args:
-        REVISION: a7969aa55c0114ad0e965e95bc65a2141ba67c75
-        VERSION: v9.0.0-beta.2
-  tikv:
-    image: anydb/tikv:master-23e0ad063022
-    build:
-      context: .
-      target: tikv
-      args:
-        REVISION: "23e0ad063022e2be3dd4007af692820d458ec707"
-        VERSION: v9.0.0-beta.2
   tidb:
     extends:
       file: ./release.yaml

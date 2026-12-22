@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun
-// Start the minimal AnyDB cluster (PD + TiKV + AnyDB).
+// Start the minimal AnyDB single-node service.
 
 import { ARG_CTX, ARG_PULL, MODE_UP, argParse } from './lib/arg.js'
 import clusterBoot from './lib/cluster.js'
@@ -10,11 +10,11 @@ const main = async () => {
   const arg_li = argParse(
       process.argv.slice(2),
       'up.js',
-      'Start the minimal AnyDB cluster (PD + TiKV + AnyDB).',
+      'Start the minimal AnyDB single-node service.',
       MODE_UP
     ),
     env_map = await clusterBoot(
-      'AnyDB Minimal Cluster',
+      'AnyDB Minimal Node',
       [COMPOSE_BASE],
       [],
       arg_li[ARG_CTX],

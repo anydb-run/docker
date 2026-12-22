@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun
-// Start AnyDB cluster together with all auto-discovered control panels under ./panel/.
+// Start AnyDB together with all auto-discovered control panels under ./panel/.
 
 import {
   ARG_CTX,
@@ -26,13 +26,13 @@ const main = async () => {
   const arg_li = argParse(
       process.argv.slice(2),
       'dev.js',
-      'Start AnyDB dev cluster (PD + TiKV + AnyDB + auto-discovered ./panel/ consoles).',
+      'Start AnyDB dev environment (AnyDB + auto-discovered ./panel/ consoles).',
       MODE_DEV
     ),
     ctx = arg_li[ARG_CTX],
     panel_li = await panelLiLoad(),
     env_map = await clusterBoot(
-      'AnyDB Local Dev Cluster',
+      'AnyDB Local Dev Environment',
       [COMPOSE_BASE, COMPOSE_PANEL],
       panelDirLi(panel_li),
       ctx,

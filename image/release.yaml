@@ -1,7 +1,3 @@
 services:
-  pd:
-    image: anydb/pd:master-a7969aa55c01-nextgen
-  tikv:
-    image: anydb/tikv:master-23e0ad063022
   tidb:
     image: anydb/tidb:master-e46bd211dc86-nextgen

@@ -1,84 +1,20 @@
-# Minimal AnyDB cluster: single-node PD 9 + TiKV 9 (API v2) + AnyDB (PG / MariaDB / Valkey).
-# Host bind mounts `./data/pd` and `./data/tikv` persist cluster state outside containers.
+# Minimal AnyDB single-node hyperconverged deployment (PG / MariaDB / Valkey).
+# Host bind mount `./data/anydb` persists node state outside the container.
 #
 # Start with `./up.js` (generates strong random `.env` secrets) or directly with:
-#   mkdir -p data/pd data/tikv
+#   mkdir -p data/anydb
 #   STORAGE_USER="$(id -u):$(id -g)" docker compose up -d
 
 name: anydb
 
 services:
-  pd:
-    extends:
-      file: ./image/release.yaml
-      service: pd
-    user: "${STORAGE_USER:-65532:65532}"
-    container_name: anydb-pd
-    restart: unless-stopped
-    networks:
-      - anydb-net
-    command:
-      - --name=pd
-      - --data-dir=/pd-data
-      - --client-urls=http://0.0.0.0:2379
-      - --peer-urls=http://0.0.0.0:2380
-      - --advertise-client-urls=http://pd:2379
-      - --advertise-peer-urls=http://pd:2380
-      - --initial-cluster=pd=http://pd:2380
-      - --config=/pd.toml
-    volumes:
-      - ./conf/pd.toml:/pd.toml:ro
-      - ./data/pd:/pd-data
-    healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:2379/health']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 5s
-
-  tikv:
-    extends:
-      file: ./image/release.yaml
-      service: tikv
-    user: "${STORAGE_USER:-65532:65532}"
-    container_name: anydb-tikv
-    security_opt:
-      - seccomp=./seccomp/tikv.json
-    environment:
-      - ANYDB_TIKV_IO_URING=${ANYDB_TIKV_IO_URING:-1}
-      - ANYDB_TIKV_SCAN_READAHEAD
-    restart: unless-stopped
-    networks:
-      - anydb-net
-    depends_on:
-      pd:
-        condition: service_healthy
-    command:
-      - --config=/tikv.toml
-      - --addr=0.0.0.0:20160
-      - --advertise-addr=tikv:20160
-      - --status-addr=0.0.0.0:20180
-      - --data-dir=/tikv-data
-      - --pd-endpoints=pd:2379
-    volumes:
-      - ./conf/tikv.toml:/tikv.toml:ro
-      - ./data/tikv:/tikv-data
-    healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:20180/status']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 10s
-
   anydb:
     image: ${ANYDB_IMAGE:-anydb/anydb:latest}
+    user: "${STORAGE_USER:-65532:65532}"
     container_name: anydb-server
     restart: unless-stopped
     networks:
       - anydb-net
-    depends_on:
-      tikv:
-        condition: service_healthy
     ports:
       - '127.0.0.1:${ANYDB_PG_PORT:-5432}:5432'
       - '127.0.0.1:${ANYDB_MARIADB_PORT:-3306}:3306'
@@ -90,13 +26,12 @@ services:
       ANYDB_VALKEY_PASSWORD: '${ANYDB_VALKEY_PASSWORD:-secret}'
     volumes:
       - ./conf/anydb.nt:/etc/anydb/anydb.nt:ro
+      - ./data/anydb:/var/lib/anydb
     healthcheck:
       test:
         [
           'CMD',
           '/usr/local/bin/anydb',
-          '--pd',
-          'http://pd:2379',
           '--host',
           '127.0.0.1',
           '--port',
