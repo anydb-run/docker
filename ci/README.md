@@ -21,10 +21,10 @@ bun test ci/ lib/
 
 ## 发布
 
-在 GitHub 组织的 Actions 设置中仅向本仓库开放变量 `DOCKERHUB_USERNAME` 和密钥 `DOCKERHUB_TOKEN`。使用专用发布身份，仅授权读取和写入 `anydb/pg` 与 `anydb/anydb`，无需删除权限。可用变量 `DOCKERHUB_NAMESPACE` 覆盖默认组织 `anydb`。请勿在仓库中保存登录信息。
+在 GitHub 组织中将 Actions 密钥 `DOCKERHUB_TOKEN` 授权给本仓库。登录名用仓库或组织变量 `DOCKERHUB_USERNAME` 设置。使用专用发布身份，仅授权读取和写入 `anydb/pg` 与 `anydb/anydb`，无需删除权限。可用变量 `DOCKERHUB_NAMESPACE` 覆盖默认组织 `anydb`。请勿在仓库中保存登录信息。
 
-手动运行 `Docker Hub` 工作流可选两个镜像或其中之一。勾选 `export_only` 时，工作流只导出已测试的双架构归档，供有权限的本地 Docker 客户端发布。推送 `v*` 标签发布 AnyDB。构建使用各自编排文件中固定的上游提交，升级时需同时复核扩展特性和 `conf/release.json` 记录的依赖版本。
+手动运行 `Docker Hub` 工作流可选两个镜像或其中之一。勾选 `export_only` 时，工作流只导出已测试的双架构归档，供有权限的本地 Docker 客户端发布。推送 `v*` 标签发布 AnyDB。构建使用各自编排文件中固定的上游提交，升级时需同时复核扩展特性和 `conf/release.json` 记录的依赖版本。切换 AnyDB 源码后会重新编译，避免复用其他版本的编译产物。
 
-每周一独立执行日期更新和 PostgreSQL 稳定版检查。只有日期任务使用内置令牌的仓库内容写权限，主分支保护可能阻止直接提交。日期更新不会触发发布。
+每周一独立执行日期更新和 PostgreSQL 稳定版检查。只有日期任务使用内置令牌 `GITHUB_TOKEN` 的仓库内容写权限，无需配置个人令牌。主分支保护可能阻止直接提交。日期更新不会触发发布。
 
 版本检查排除预发布版和不支持的系列。两个平台均通过验证后才合并清单。PostgreSQL 的具体版本与 `latest` 必须指向同一份双架构清单。标签缺失、不同步或发布失败会在下次检查时重试。
