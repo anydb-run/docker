@@ -5,7 +5,7 @@ RUN rustup component add rust-src
 WORKDIR /src
 # Cargo resolves the optional workerd path even for the default server.
 COPY --from=workerd . worker/workerd/anydb/rs/
-COPY --from=source --exclude=i18n --exclude=**/i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
+COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
 
 ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -43,6 +43,7 @@ const main = async () => {
       (resolved_map) => panelBeforeUp(panel_li, resolved_map)
     ),
     url_li = await panelReadyWait(ctx, panel_li, env_map)
+  remember('anydb')
   endpointPrint(env_map, panelConsoleRowLi(panel_li, env_map))
   if (arg_li[ARG_OPEN]) {
     urlOpen(url_li)
