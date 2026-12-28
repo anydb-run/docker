@@ -184,8 +184,8 @@ export const langResolve = (override = '') =>
     "      PGADMIN_REPLACE_SERVERS_ON_STARTUP: 'True'",
     "      PGADMIN_DISABLE_POSTFIX: '1'",
     '    volumes:',
-    '      - ./data/pgadmin/servers.json:/pgadmin4/servers.json:ro',
-    '      - ./data/pgadmin:/var/lib/pgadmin'
+    '      - ../data/pgadmin/servers.json:/pgadmin4/servers.json:ro',
+    '      - ../data/pgadmin:/var/lib/pgadmin'
   ],
   beforeUp = async () => {
     const srv_path = join(DATA_DIR, 'pgadmin', 'servers.json')

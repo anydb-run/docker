@@ -1,0 +1,31 @@
+name: anydb
+
+services:
+  anydb:
+    image: ${ANYDB_IMAGE:-anydb/anydb:latest}
+    build:
+      context: ..
+      dockerfile: anydb/Dockerfile
+      additional_contexts:
+        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#892e81954d4dce5aa4b3d4b2fc83226e8a2fd4d0}
+        workerd: ${WORKERD_SOURCE:-https://github.com/anydb-run/anydb-workerd.git#fb874189eff224a2de01a633e40c0a384ad0b725:anydb/rs}
+    user: "${STORAGE_USER:-65532:65532}"
+    restart: unless-stopped
+    networks: [anydb-net]
+    ports:
+      - "127.0.0.1:${ANYDB_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${ANYDB_ADMIN_PORT:-9187}:9187"
+    environment:
+      ANYDB_POSTGRESQL_PASSWORD: ${ANYDB_POSTGRESQL_PASSWORD:?set ANYDB_POSTGRESQL_PASSWORD}
+    volumes:
+      - type: bind
+        source: ${ANYDB_DATA:-../data/anydb}
+        target: /var/lib/anydb
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/anydb", "--host", "127.0.0.1", "--port", "5432", "doctor", "--engine", "pg"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+networks:
+  anydb-net:

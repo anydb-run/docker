@@ -1,0 +1,28 @@
+name: anydb-pg
+
+services:
+  pg:
+    image: ${PG_IMAGE:-anydb/pg:latest}
+    build:
+      context: ..
+      dockerfile: pg/Dockerfile
+      additional_contexts:
+        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#e81490c1cdb664f89f5455b436299a23f5af087e}
+    environment:
+      POSTGRES_DB: anydb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-${ANYDB_POSTGRESQL_PASSWORD:?set POSTGRES_PASSWORD}}
+    ports:
+      - "127.0.0.1:${PG_PORT:-45432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d anydb -c "SELECT '255'::u8"
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  pg_data:

@@ -1,0 +1,76 @@
+#!/usr/bin/env bun
+import { strict as assert } from 'node:assert'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { capture, run } from './ci/lib.js'
+
+const service_li = Bun.argv.slice(2)
+if (!service_li.length) service_li.push('pg', 'anydb')
+if (service_li.some((service) => !['pg', 'anydb'].includes(service)))
+  throw new Error('Usage: ./smoke.js [pg] [anydb]')
+
+// Use only disposable volumes, ports and credentials, even when run from a live deployment.
+const dir = mkdtempSync(join(tmpdir(), 'anydb-')),
+  env = {
+    POSTGRES_PASSWORD: crypto.randomUUID(),
+    ANYDB_POSTGRESQL_PASSWORD: crypto.randomUUID(),
+    DEV_ANYDB_DATA: dir,
+    STORAGE_USER: process.getuid() + ':' + process.getgid(),
+    PG_PORT: '0',
+    DEV_PG_PORT: '0',
+    DEV_ANYDB_PORT: '0'
+  },
+  base = ['docker', 'compose', '-p', 'smoke-' + crypto.randomUUID(), '-f', service_li.includes('anydb') ? 'anydb.dev/compose.yaml' : 'pg/compose.yaml'],
+  compose = (...arg) => run([...base, ...arg], { env }),
+  up = () => compose('up', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '150', ...service_li),
+  query = (sql) => {
+    const { stdout, stderr, code } = capture([
+      ...base, 'exec', '-T', 'pg', 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1',
+      '-U', 'postgres', '-d', 'anydb', '-c', sql
+    ], { env })
+    assert.equal(code, 0, stderr)
+    return stdout
+  },
+  anyQuery = (sql) => {
+    const { stdout, stderr, code } = capture([
+      ...base, 'exec', '-T', '-e', 'PGPASSWORD', 'anydb', '/usr/local/bin/anydb',
+      '--host', '127.0.0.1', '--port', '5432', '--no-tls', '--user', 'anydb',
+      '--database', 'anydb', '--format', 'csv', 'shell', '-c', sql
+    ], { env: { ...env, PGPASSWORD: env.ANYDB_POSTGRESQL_PASSWORD } })
+    assert.equal(code, 0, stderr)
+    return stdout
+  },
+  pg = service_li.includes('pg'),
+  anydb = service_li.includes('anydb'),
+  objectDir = join(dir, 'obj-core-0')
+
+try {
+  await up()
+  if (pg) {
+    const version = query('SHOW server_version').split(' ')[0]
+    if (process.env.PG_EXPECTED) assert.equal(version, process.env.PG_EXPECTED)
+    console.log('PostgreSQL ' + version)
+    assert.equal(query("SELECT count(*) FROM pg_extension WHERE extname='anydb_pgext'"), '1')
+    query('CREATE DATABASE pgext_install TEMPLATE template0')
+    await compose('exec', '-T', 'pg', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres',
+      '-d', 'pgext_install', '-c', 'CREATE EXTENSION anydb_pgext', '-c', "SELECT '255'::u8")
+    query("CREATE TABLE check_pg AS SELECT '255'::u8 AS n, '[1,2]'::vector AS v")
+  }
+  if (anydb) {
+    anyQuery('CREATE TABLE check_obj (id int PRIMARY KEY)')
+    anyQuery('INSERT INTO check_obj VALUES (42)')
+    assert.ok(readdirSync(join(objectDir, 'segments')).length)
+  }
+  await compose('down')
+  await up()
+  if (pg) assert.equal(query('SELECT n,v FROM check_pg'), '255|[1,2]')
+  if (anydb) assert.equal(anyQuery('SELECT id FROM check_obj').split('\n').at(-1), '42')
+} catch (error) {
+  // Never echo database logs containing connection details in CI.
+  await compose('ps')
+  throw error
+} finally {
+  await compose('down', '-v')
+  rmSync(dir, { recursive: true, force: true })
+}

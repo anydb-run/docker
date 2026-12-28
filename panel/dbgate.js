@@ -149,7 +149,7 @@ export const langResolve = (override = '') =>
     "      PORT_valkey: '6379'",
     "      PASSWORD_valkey: '${ANYDB_VALKEY_PASSWORD:-secret}'",
     '    volumes:',
-    '      - ./data/dbgate:/root/.dbgate'
+    '      - ../data/dbgate:/root/.dbgate'
   ],
   readyUrl = (port) => 'http://127.0.0.1:' + port + '/',
   openUrl = (port) => 'http://127.0.0.1:' + port + '/',

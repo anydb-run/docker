@@ -20,6 +20,7 @@ import {
   panelReadyWait
 } from './lib/panel.js'
 import { COMPOSE_BASE, COMPOSE_PANEL } from './lib/path.js'
+import { remember } from './lib/project.js'
 import urlOpen from './lib/urlOpen.js'
 
 const main = async () => {

@@ -30,79 +30,30 @@ cd anydb-docker
 
 ## Directory and Reuse Plan
 
-The orchestration configuration is split into two layers—minimal single-node runtime and development panel overlay—with shared helper modules avoiding duplicate probe and CLI code:
+Each deployment directory has one Compose file. Run the scripts with Bun and Docker Compose. See [本地启动与镜像发布](ci/README.md) for setup, persistence and release details.
 
-- `docker-compose.yml`: Minimal single-node orchestration running hyperconverged `anydbd` with a persistent mount at `./data/anydb`
-- `up.js`: One-click startup script for the minimal node, generating high-strength random secrets in `.env`
-- `dev.js`: One-click local development startup script launching `anydbd` alongside auto-discovered `./panel/` consoles
-- `down.js`: Unified stop script preserving `./data/` by default; pass `--clean` to remove local persistent state
-- `lib/docker.js`: Shared logic for container context detection, Compose invocation, persistent directory initialization, and readiness waits
-- `lib/env.js`: Command-line argument parsing, `.env` secret generation (`0600`), and endpoint summary formatting
-- `lib/lang.js`: Host OS language detection and multi-console language mapping
-- `.env.example`: Sample environment variables file with default image tag and host loopback ports
-- `conf/anydb.nt`: Default in-container configuration for `anydbd` exposing PG, MariaDB, Valkey, and admin ports
+- `./up.js pg` starts PostgreSQL with `anydb_pgext` on loopback port 45432.
+- `./up.js anydb` starts AnyDB on port 5432 with local storage under `data/anydb`.
+- `./up.js anydb.dev` starts both on ports 55432 and 55433 with separate data.
 
 ## One-Click Local Development Environment
 
-Ideal for daily local development and integration testing, launching `anydbd` together with auto-discovered control panels:
-
-```bash
-./dev.js
-```
-
-Common parameter descriptions:
-
-- `--pull`: Pull the latest image from the public registry before starting
-- `--no-open`: Skip automatically opening a browser window after startup completes
-- `--context`: Explicitly specify the Docker context name
-- `--lang`: Manually override the console UI language code
-
-Stop the environment:
-
-```bash
-# Stop and remove containers only; persistent data and local password config are retained
+```sh
+./up.js anydb.dev
 ./down.js
-
-# Stop containers and also clear the persistent data directory
-./down.js --clean
-```
-
-## Start the Minimal Node
-
-When only the database and cache service is needed (no web consoles), run `./up.js` or native Docker Compose directly:
-
-```bash
 ./up.js
 ```
 
-Or start directly with native Docker Compose:
+The scripts remember the last successful selection in `.pre`. Use `./dev.js` separately for the optional web consoles. Stopping a project preserves its data. The explicit `--clean` flag removes its named volumes and leaves host directories intact.
 
-```bash
-mkdir -p data/anydb
-docker compose up -d
-```
+## Start the Minimal Node
 
-Check status and probe endpoints:
-
-```bash
-docker compose ps
-docker compose exec anydb /usr/local/bin/anydb --host 127.0.0.1 --port 5432 doctor
-curl -sf http://127.0.0.1:9187/healthz && echo ""
-```
-
-Connect to each compatible protocol port (see `./up.js` output or `.env` for passwords):
-
-```bash
-# Connect to the PostgreSQL protocol port
+```sh
+./up.js anydb
+docker compose --env-file .env -f anydb/compose.yaml ps
 psql -h 127.0.0.1 -p 5432 -U anydb -d anydb -c "SELECT version();"
-
-# Connect to the MariaDB protocol port
-mysql -h 127.0.0.1 -P 3306 -u anydb
-
-# Connect to the Valkey protocol port (with authentication password)
-redis-cli -h 127.0.0.1 -p 6379 -a <ANYDB_VALKEY_PASSWORD> PING
 ```
 
 ## Image Source Code and Public Releases
 
-Multi-architecture lightweight runtime images are packaged based on a Debian minimal unprivileged dynamic runtime environment. The corresponding build scripts and descriptor files are maintained in the main source repository: [GitHub](https://github.com/anydb-run/anydb/tree/main/docker/anydb) and [AtomGit](https://atomgit.com/anydb/anydb/tree/main/docker/anydb).
+The [Docker Hub workflow](.github/workflows/image.yml) builds and tests Linux AMD64 and ARM64 images from pinned [AnyDB sources](https://github.com/anydb-run/anydb). The weekly check compares the supported stable PostgreSQL version with both registry tags. Use `./smoke.js` to verify a pair of local images in a disposable environment.

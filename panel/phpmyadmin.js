@@ -225,7 +225,7 @@ export const langResolve = (override = '') => langResolveMapped(override, PMA_ZH
     "      ANYDB_MARIADB_USER: '${ANYDB_MARIADB_USER:-anydb}'",
     "      ANYDB_MARIADB_PASSWORD: '${ANYDB_MARIADB_PASSWORD:-secret}'",
     '    volumes:',
-    '      - ./data/phpmyadmin/config.user.inc.php:/etc/phpmyadmin/config.user.inc.php:ro'
+    '      - ../data/phpmyadmin/config.user.inc.php:/etc/phpmyadmin/config.user.inc.php:ro'
   ],
   beforeUp = async (env_map) => {
     const lang = env_map.get(PANEL_LANG_KEY),

@@ -1,31 +1,9 @@
-#!/usr/bin/env -S bun
-// Start the minimal AnyDB single-node service.
-
-import { ARG_CTX, ARG_PULL, MODE_UP, argParse } from './lib/arg.js'
-import clusterBoot from './lib/cluster.js'
-import { endpointPrint } from './lib/out.js'
-import { COMPOSE_BASE } from './lib/path.js'
-
-const main = async () => {
-  const arg_li = argParse(
-      process.argv.slice(2),
-      'up.js',
-      'Start the minimal AnyDB single-node service.',
-      MODE_UP
-    ),
-    env_map = await clusterBoot(
-      'AnyDB Minimal Node',
-      [COMPOSE_BASE],
-      [],
-      arg_li[ARG_CTX],
-      arg_li[ARG_PULL]
-    )
-  endpointPrint(env_map)
-}
+#!/usr/bin/env bun
+import { project } from './lib/project.js'
 
 try {
-  await main()
-} catch (err) {
-  console.error('\nerror: ' + (err?.message || err))
-  process.exit(1)
+  await project('up', Bun.argv.slice(2))
+} catch (error) {
+  console.error(error.message)
+  process.exitCode = 1
 }
