@@ -1,0 +1,51 @@
+FROM rustlang/rust:nightly-trixie AS builder
+
+RUN rustup component add rust-src
+
+WORKDIR /src
+# Cargo resolves the optional workerd path even for the default server.
+COPY --from=workerd . worker/workerd/anydb/rs/
+COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
+
+ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+# Build both server/CLI (`app/Cargo.toml`) and standalone stateless compactor (`compact/Cargo.toml`).
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    target=$(rustc -vV | sed -n 's/^host: //p') && \
+    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv -p anydb_cli && \
+    cargo build --target "$target" --manifest-path compact/Cargo.toml --target-dir /src/target/compact --locked -Z build-std=std,panic_abort --release -p anydb_compact && \
+    mkdir -p /out && \
+    cp /src/target/"$target"/release/anydbd /out/anydbd && \
+    cp /src/target/"$target"/release/anydb /out/anydb && \
+    cp /src/target/compact/"$target"/release/anydb-compactd /out/anydb-compactd
+
+FROM debian:trixie-slim
+
+ARG VERSION=0.1.0
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="anydb-chaos" \
+      org.opencontainers.image.description="Isolated multi-process chaos testing image for anydbd, anydb CLI, and anydb-compactd" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MulanPSL-2.0"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 65532 -r nonroot && \
+    useradd -u 65532 -g 65532 -r -m -s /sbin/nologin nonroot && \
+    mkdir -p /etc/anydb /var/lib/anydb /var/lib/anydb-compact && \
+    chown -R 65532:65532 /var/lib/anydb /var/lib/anydb-compact
+
+COPY --from=builder --chmod=0755 /out/anydbd /usr/local/bin/anydbd
+COPY --from=builder --chmod=0755 /out/anydb /usr/local/bin/anydb
+COPY --from=builder --chmod=0755 /out/anydb-compactd /usr/local/bin/anydb-compactd
+
+EXPOSE 5432 9000 9187 9200/udp
+
+USER 65532:65532
+WORKDIR /var/lib/anydb
+
+ENTRYPOINT ["/usr/local/bin/anydbd"]
+CMD ["--conf-dir", "/etc/anydb"]
