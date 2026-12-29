@@ -69,7 +69,18 @@ try {
     query('CREATE DATABASE pgext_install TEMPLATE template0')
     await compose('exec', '-T', 'pg', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres',
       '-d', 'pgext_install', '-c', 'CREATE EXTENSION anydb_pgext', '-c', "SELECT '255'::u8")
-    query("CREATE TABLE check_pg AS SELECT '255'::u8 AS n, '[1,2]'::vector AS v")
+    query(
+      "CREATE TABLE check_pg AS SELECT '255'::u8 AS n, '[1,2]'::vector AS v, " +
+        "'\\x00112233445566778899aabbccddeeff'::hash16 AS h16, " +
+        "'\\x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'::hash32 AS h32"
+    )
+    assert.equal(query("SELECT pg_column_size(h16) || ',' || pg_column_size(h32) FROM check_pg"), '16,32')
+    assert.equal(query("SELECT ('00112233-4455-6677-8899-aabbccddeeff'::uuid)::hash16::uuid::text"), '00112233-4455-6677-8899-aabbccddeeff')
+    assert.equal(query("SELECT octet_length(h16) || ',' || octet_length(h32) FROM check_pg"), '16,32')
+    query('CREATE INDEX check_pg_h16_idx ON check_pg (h16)')
+    query('CREATE INDEX check_pg_h32_idx ON check_pg USING hash (h32)')
+    assert.equal(query("SELECT min(h16)::text || '|' || max(h32)::text FROM check_pg"),
+      '\\x00112233445566778899aabbccddeeff|\\x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f')
   }
   if (anydb) {
     await checkEndpoints()
@@ -79,7 +90,12 @@ try {
   }
   await compose('down')
   await up()
-  if (pg) assert.equal(query('SELECT n,v FROM check_pg'), '255|[1,2]')
+  if (pg) {
+    assert.equal(
+      query('SELECT n,v,h16,h32 FROM check_pg'),
+      '255|[1,2]|\\x00112233445566778899aabbccddeeff|\\x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
+    )
+  }
   if (anydb) {
     await checkEndpoints()
     assert.equal(anyQuery('SELECT id FROM check_obj').split('\n').at(-1), '42')
