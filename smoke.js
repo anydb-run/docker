@@ -19,11 +19,25 @@ const dir = mkdtempSync(join(tmpdir(), 'anydb-')),
     STORAGE_USER: process.getuid() + ':' + process.getgid(),
     PG_PORT: '0',
     DEV_PG_PORT: '0',
-    DEV_ANYDB_PORT: '0'
+    DEV_ANYDB_PORT: '0',
+    DEV_ANYDB_S3_PORT: '0',
+    DEV_ANYDB_ADMIN_PORT: '0'
   },
   base = ['docker', 'compose', '-p', 'smoke-' + crypto.randomUUID(), '-f', service_li.includes('anydb') ? 'anydb.dev/compose.yaml' : 'pg/compose.yaml'],
   compose = (...arg) => run([...base, ...arg], { env }),
   up = () => compose('up', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '150', ...service_li),
+  request = (port, path) => {
+    const { stdout, stderr, code } = capture([...base, 'port', 'anydb', port], { env })
+    assert.equal(code, 0, stderr)
+    return fetch('http://' + stdout + path, { signal: AbortSignal.timeout(5000) })
+  },
+  checkEndpoints = async () => {
+    const health = await request('9187', '/healthz')
+    assert.equal(health.status, 200)
+    const s3 = await request('9000', '/')
+    assert.equal(s3.status, 403)
+    assert.match(await s3.text(), /<Code>AccessDenied<\/Code>/)
+  },
   query = (sql) => {
     const { stdout, stderr, code } = capture([
       ...base, 'exec', '-T', 'pg', 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1',
@@ -58,6 +72,7 @@ try {
     query("CREATE TABLE check_pg AS SELECT '255'::u8 AS n, '[1,2]'::vector AS v")
   }
   if (anydb) {
+    await checkEndpoints()
     anyQuery('CREATE TABLE check_obj (id int PRIMARY KEY)')
     anyQuery('INSERT INTO check_obj VALUES (42)')
     assert.ok(readdirSync(join(objectDir, 'segments')).length)
@@ -65,7 +80,10 @@ try {
   await compose('down')
   await up()
   if (pg) assert.equal(query('SELECT n,v FROM check_pg'), '255|[1,2]')
-  if (anydb) assert.equal(anyQuery('SELECT id FROM check_obj').split('\n').at(-1), '42')
+  if (anydb) {
+    await checkEndpoints()
+    assert.equal(anyQuery('SELECT id FROM check_obj').split('\n').at(-1), '42')
+  }
 } catch (error) {
   // Never echo database logs containing connection details in CI.
   await compose('ps')

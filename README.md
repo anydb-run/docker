@@ -33,8 +33,8 @@ cd anydb-docker
 Each deployment directory has one Compose file. Run the scripts with Bun and Docker Compose. See [本地启动与镜像发布](ci/README.md) for setup, persistence and release details.
 
 - `./up.js pg` starts PostgreSQL with `anydb_pgext` on loopback port 45432.
-- `./up.js anydb` starts AnyDB on port 5432 with local storage under `data/anydb`.
-- `./up.js anydb.dev` starts both on ports 55432 and 55433 with separate data.
+- `./up.js anydb` starts AnyDB on ports 5432 (PostgreSQL), 9000 (S3) and 9187 (health and metrics) with local storage under `data/anydb`.
+- `./up.js anydb.dev` starts PostgreSQL on 55432 and AnyDB on 55433 (PostgreSQL), 59000 (S3) and 59187 (health and metrics). Add `--build` to compile both images from the adjacent `../anydb` checkout and its `worker/workerd` sources.
 
 ## One-Click Local Development Environment
 

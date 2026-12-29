@@ -5,11 +5,11 @@ COPY --from=source rust-toolchain.toml ./
 RUN rustup toolchain install --profile minimal --no-self-update
 
 # Cargo resolves the optional workerd path even for the default server.
-COPY --from=workerd . worker/workerd/anydb/rs/
-COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
+COPY --from=workerd --exclude=target --exclude=.git --exclude=.env* . worker/workerd/anydb/rs/
+COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=dist --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
 
 ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Never share compiled artifacts between unrelated source revisions.
+# Keep compiled artifacts scoped to the source layer.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     target=$(rustc -vV | sed -n 's/^host: //p') && \
