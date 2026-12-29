@@ -1,8 +1,9 @@
 FROM rustlang/rust:nightly-trixie AS builder
 
-RUN rustup component add rust-src
-
 WORKDIR /src
+COPY --from=source rust-toolchain.toml ./
+RUN rustup toolchain install --profile minimal --no-self-update
+
 # Cargo resolves the optional workerd path even for the default server.
 COPY --from=workerd . worker/workerd/anydb/rs/
 COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
@@ -34,8 +35,9 @@ COPY --from=builder --chmod=0755 /out/anydbd /usr/local/bin/anydbd
 COPY --from=builder --chmod=0755 /out/anydb /usr/local/bin/anydb
 WORKDIR /etc/anydb
 COPY --from=source --chmod=0644 docker/anydb/conf/ /etc/anydb/
+COPY --chmod=0644 anydb/s3.nt /etc/anydb/
 
-EXPOSE 5432 3306 6379 9187 9200/udp 9201/udp 9202/udp
+EXPOSE 5432 9000 9187 9200/udp 9201/udp 9202/udp
 
 USER nonroot:nonroot
 WORKDIR /var/lib/anydb

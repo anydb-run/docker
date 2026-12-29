@@ -1,4 +1,4 @@
-name: anydb-dev
+name: anydb-pg-dev
 
 services:
   pg:
@@ -15,7 +15,9 @@ services:
     networks: !override [default]
     ports: !override
       - "127.0.0.1:${DEV_ANYDB_PORT:-55433}:5432"
-    volumes: !override
+      - "127.0.0.1:${DEV_ANYDB_S3_PORT:-59000}:9000"
+      - "127.0.0.1:${DEV_ANYDB_ADMIN_PORT:-59187}:9187"
+    volumes:
       - type: bind
         source: ${DEV_ANYDB_DATA:-../data/anydb.dev}
         target: /var/lib/anydb
