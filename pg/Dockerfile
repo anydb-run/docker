@@ -14,6 +14,9 @@ COPY --from=rust /usr/local/rustup /usr/local/rustup
 WORKDIR /src
 COPY --from=source type/Cargo.toml type/
 COPY --from=source type/core/int type/core/int
+COPY --from=source type/core/hash type/core/hash
+COPY --from=source alg/struct/Cargo.toml alg/struct/
+COPY --from=source alg/struct/vec_dist alg/struct/vec_dist
 COPY --from=source plugin/pgext plugin/pgext
 WORKDIR /src/plugin/pgext
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
