@@ -42,7 +42,7 @@ COPY --from=builder --chmod=0755 /out/anydbd /usr/local/bin/anydbd
 COPY --from=builder --chmod=0755 /out/anydb /usr/local/bin/anydb
 COPY --from=builder --chmod=0755 /out/anydb-compactd /usr/local/bin/anydb-compactd
 
-EXPOSE 5432 9000 9187 9200/udp
+EXPOSE 5432 9000/udp 9001/udp 9002/udp 9187
 
 USER 65532:65532
 WORKDIR /var/lib/anydb

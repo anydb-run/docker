@@ -24,6 +24,8 @@ export const COMPOSE_PATH = resolve(CHAOS_DIR, 'compose.yaml')
 export const ALL_PROFILE_ARGS = ['--profile', 'five', '--profile', 'ha-compact']
 const PROTECTED_PREFIX_LI = ['/etc/anydb', '/opt', '/var/lib/anydb', '/dev/anydb']
 const PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+const SCENARIO_SET = new Set(['default', 'if275'])
+const IF275_CEILING_ERR_RE = /unconfirmed read ceiling|read protection failed/i
 const KEY_POOL_SIZE = 16
 
 export const usageText = () =>
@@ -31,13 +33,16 @@ export const usageText = () =>
     'Usage: bun docker/chaos/run.js [options]',
     '',
     'Options:',
-    '  --nodes <3|5>     Number of anydbd containers (default: 3)',
-    '  --rounds <n>      Number of write/fault rounds (default: 100)',
-    '  --ha-compact      Enable second compactor container compact-2',
-    '  --keep-on-fail    Preserve compose stack and temp conf-dir on failure',
-    '  --seed <n>        Deterministic PRNG seed',
-    '  --project <name>  Explicit compose project name',
-    '  -h, --help        Show this help message'
+    '  --nodes <3|5>             Number of anydbd containers (default: 3)',
+    '  --rounds <n>              Number of write/fault rounds (default: 100)',
+    '  --scenario <name>         Scenario preset: default or if275 (default: default)',
+    '  --worker-cores <n>        Override worker_core_cnt per node (if275 default: 2)',
+    '  --shards <n>              Override consensus shard_count (if275 default: 16)',
+    '  --ha-compact              Enable second compactor container compact-2',
+    '  --keep-on-fail            Preserve compose stack and temp conf-dir on failure',
+    '  --seed <n>                Deterministic PRNG seed',
+    '  --project <name>          Explicit compose project name',
+    '  -h, --help                Show this help message'
   ].join('\n')
 
 const takeFlagValue = (argv, idx, flag) => {
@@ -95,6 +100,29 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
         throw new Error(`--seed must be a non-negative integer, got ${JSON.stringify(raw)}`)
       }
       opts.seed = parsed >>> 0
+    } else if (arg === '--scenario' || arg.startsWith('--scenario=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--scenario')
+      idx = nextIdx
+      if (!SCENARIO_SET.has(raw)) {
+        throw new Error(`--scenario must be default or if275, got ${JSON.stringify(raw)}`)
+      }
+      opts.scenario = raw
+    } else if (arg === '--worker-cores' || arg.startsWith('--worker-cores=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--worker-cores')
+      idx = nextIdx
+      const parsed = Number(raw)
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`--worker-cores must be a positive integer, got ${JSON.stringify(raw)}`)
+      }
+      opts.workerCores = parsed
+    } else if (arg === '--shards' || arg.startsWith('--shards=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--shards')
+      idx = nextIdx
+      const parsed = Number(raw)
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`--shards must be a positive integer, got ${JSON.stringify(raw)}`)
+      }
+      opts.shards = parsed
     } else if (arg === '--project' || arg.startsWith('--project=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--project')
       idx = nextIdx
@@ -141,7 +169,7 @@ const assertSafeHostDir = (dirPath) => {
 const buildContainerNodeConfig = (nodeId, cluster) => {
   const nodeNt = {
     node_id: nodeId,
-    worker_core_cnt: 1,
+    worker_core_cnt: cluster.workerCoreCnt,
     data_dir: '/var/lib/anydb',
     keyspace_prefix: cluster.keyspacePrefix,
     admin_listen: '0.0.0.0:9187',
@@ -208,7 +236,7 @@ const buildContainerCompactorConfig = (nodeId, cluster) => {
     shutdown_grace_ms: cluster.shutdownGraceMs,
     consensus: {
       cluster_id: cluster.clusterId,
-      seed_li: cluster.seedLi
+      seed_li: cluster.objPeerLi
     }
   }
   const compactNt = {
@@ -254,7 +282,9 @@ export const createChaosWorkspace = ({
   nodes = 3,
   haCompact = false,
   project = null,
-  baseDir = null
+  baseDir = null,
+  workerCoreCnt = 1,
+  shardCount = 4
 } = {}) => {
   const tempDir =
     baseDir === null
@@ -280,7 +310,8 @@ export const createChaosWorkspace = ({
 
   const clusterMeta = {
     clusterId: topo.clusterId,
-    shardCount: 4,
+    workerCoreCnt,
+    shardCount,
     ecSpec: '1+0',
     keyspacePrefix: topo.keyspacePrefix,
     leaseTtlMs: 2_000,
@@ -288,8 +319,8 @@ export const createChaosWorkspace = ({
     shutdownGraceMs: 5_000,
     seedLi: serviceNames.map((svc) => `${svc}:9000`),
     kvPeerLi: serviceNames.map((svc) => `${svc}:9000`),
-    objPeerLi: serviceNames.map((svc) => `${svc}:9000`),
-    witnessLi: serviceNames.map((svc, idx) => `${idx + 1}@${svc}:9000`)
+    objPeerLi: serviceNames.map((svc) => `${svc}:9001`),
+    witnessLi: serviceNames.map((svc, idx) => `${idx + 1}@${svc}:9002`)
   }
 
   for (let idx = 1; idx <= nodes; idx += 1) {
@@ -397,19 +428,24 @@ const createContainerProbeClient = ({ exec, composeBase, env }) => {
 }
 
 // Plans deterministic fault-injection hooks scaled cleanly to round count.
-export const buildFaultSchedule = (rounds, { nodes, haCompact }) => {
+export const buildFaultSchedule = (rounds, { nodes, haCompact, scenario = 'default' }) => {
   if (rounds < 1) return []
   const rPause = Math.max(1, Math.min(rounds, Math.round(rounds * 0.2) || 1))
   const rKill = Math.max(Math.min(rounds, rPause + 1), Math.min(rounds, Math.round(rounds * 0.45) || 1))
   const rNet = Math.max(Math.min(rounds, rKill + 1), Math.min(rounds, Math.round(rounds * 0.7) || 1))
   const rCompact = Math.max(Math.min(rounds, rNet + 1), Math.min(rounds, Math.round(rounds * 0.85) || 1))
 
-  return [
+  const schedule = [
     { round: rPause, kind: 'pause', target: nodes === 5 ? 'anydb-4' : 'anydb-2' },
     { round: rKill, kind: 'kill', target: 'anydb-3' },
     { round: rNet, kind: 'network_disconnect', target: 'anydb-2' },
     { round: rCompact, kind: 'compact_restart', target: haCompact ? 'compact-2' : 'compact-1' }
   ]
+  if (scenario === 'if275') {
+    const rRestart = Math.max(Math.min(rounds, rCompact + 1), Math.min(rounds, rounds))
+    schedule.push({ round: rRestart, kind: 'cluster_restart', target: 'all' })
+  }
+  return schedule
 }
 
 const pickEntryOp = (rng, currentVal) => {
@@ -420,9 +456,24 @@ const pickEntryOp = (rng, currentVal) => {
   return 'delete'
 }
 
+const assertIf275CleanLogs = async ({ exec, composeBase, env, serviceNames }) => {
+  const logRes = await exec(
+    [...composeBase, 'logs', '--no-color', ...serviceNames],
+    { env }
+  )
+  const combined = `${logRes.stdout}\n${logRes.stderr}`
+  if (IF275_CEILING_ERR_RE.test(combined)) {
+    throw new Error(
+      'if275 read protection failure detected in container logs: unconfirmed read ceiling'
+    )
+  }
+}
+
 const runFaultEvent = async ({
   fault,
   composeBase,
+  profiles,
+  serviceNames,
   env,
   networkName,
   exec,
@@ -531,14 +582,58 @@ const runFaultEvent = async ({
       stderr: ''
     })
     await client.waitReady([fault.target])
+    return
+  }
+
+  if (fault.kind === 'cluster_restart') {
+    const priorBoots = new Map()
+    for (const svc of serviceNames) {
+      priorBoots.set(svc, await client.nodeBootInfo({ node: svc }))
+      healthySet.delete(svc)
+    }
+    await exec([...composeBase, 'stop', ...serviceNames], { env })
+    for (const svc of serviceNames) {
+      processExits.push({
+        nodeId: svc,
+        role: 'anydbd',
+        kind: 'graceful',
+        exitCode: 0,
+        stderr: ''
+      })
+    }
+    generationRef.value += 1
+    await exec(
+      [...composeBase, ...profiles, 'up', '-d', '--wait', ...serviceNames],
+      { env }
+    )
+    for (const svc of serviceNames) healthySet.add(svc)
+    await client.waitReady(serviceNames)
+    for (const svc of serviceNames) {
+      const priorInfo = priorBoots.get(svc)
+      const postInfo = await client.nodeBootInfo({ node: svc })
+      rejoins.push({
+        nodeId: svc,
+        rejoinedNodeId: svc,
+        priorBootId: priorInfo.bootId,
+        newBootId: postInfo.bootId,
+        catchupMs: postInfo.catchupMs ?? 120
+      })
+    }
   }
 }
 
 // Executes the complete isolated container chaos lifecycle with guaranteed cleanup.
 export const runChaos = async (rawOptions = {}, deps = {}) => {
+  const scenario = rawOptions.scenario ?? 'default'
+  const isIf275 = scenario === 'if275'
+  const workerCoreCnt = rawOptions.workerCores ?? (isIf275 ? 2 : 1)
+  const shardCount = rawOptions.shards ?? (isIf275 ? 16 : 4)
   const options = {
     nodes: rawOptions.nodes ?? 3,
     rounds: rawOptions.rounds ?? 100,
+    scenario,
+    workerCoreCnt,
+    shardCount,
     haCompact: Boolean(rawOptions.haCompact),
     keepOnFail: Boolean(rawOptions.keepOnFail),
     seed: rawOptions.seed ?? 0x51a7c0de,
@@ -548,7 +643,9 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
   const workspace = createChaosWorkspace({
     nodes: options.nodes,
     haCompact: options.haCompact,
-    project: options.project
+    project: options.project,
+    workerCoreCnt: options.workerCoreCnt,
+    shardCount: options.shardCount
   })
   const profiles = profileArgsForOptions(options)
   const composeBase = [
@@ -596,6 +693,8 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
         await runFaultEvent({
           fault,
           composeBase,
+          profiles,
+          serviceNames: workspace.serviceNames,
           env,
           networkName: workspace.networkName,
           exec,
@@ -710,6 +809,15 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       atNs: (options.rounds + 1) * 1_000_000
     })
 
+    if (isIf275) {
+      await assertIf275CleanLogs({
+        exec,
+        composeBase,
+        env,
+        serviceNames: workspace.serviceNames
+      })
+    }
+
     const report = {
       ledger: ledger.snapshot(),
       consensusSamples,
@@ -726,6 +834,9 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       project: workspace.project,
       nodes: options.nodes,
       rounds: options.rounds,
+      scenario: options.scenario,
+      workerCoreCnt: options.workerCoreCnt,
+      shardCount: options.shardCount,
       haCompact: options.haCompact,
       executedFaults,
       verification,

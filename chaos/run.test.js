@@ -13,6 +13,7 @@ import {
 } from '../../compat/cluster/ledger.js'
 import {
   COMPOSE_PATH,
+  createChaosWorkspace,
   parseArgs,
   profileArgsForOptions,
   runChaos
@@ -30,7 +31,8 @@ afterEach(() => {
 const createMockRig = ({
   corruptReadOnce = false,
   failCommandMatch = null,
-  captureConfSnapshot = false
+  captureConfSnapshot = false,
+  logsOutput = ''
 } = {}) => {
   const calls = []
   const kv = new Map()
@@ -69,6 +71,16 @@ const createMockRig = ({
       const target = cmd[cmd.length - 1]
       bootIds.set(target, (bootIds.get(target) ?? 1) + 1)
       currentGen += 1
+    }
+    if (cmd[0] === 'docker' && cmd[1] === 'compose' && cmd.includes('stop')) {
+      const stopIdx = cmd.indexOf('stop')
+      for (const svc of cmd.slice(stopIdx + 1)) {
+        bootIds.set(svc, (bootIds.get(svc) ?? 1) + 1)
+      }
+      currentGen += 1
+    }
+    if (cmd[0] === 'docker' && cmd[1] === 'compose' && cmd.includes('logs')) {
+      return { code: 0, stdout: logsOutput, stderr: '' }
     }
     if (cmd[0] === 'docker' && cmd[1] === 'network' && cmd[2] === 'disconnect') {
       currentGen += 1
@@ -221,6 +233,16 @@ describe('docker/chaos/run.js', () => {
       expect(existsSync(join(ctx.workspace.confDir, 'node1', 'node.nt'))).toBe(true)
       expect(existsSync(join(ctx.workspace.confDir, 'node3', 'pg.nt'))).toBe(true)
       expect(existsSync(join(ctx.workspace.confDir, 'compact1', 'compact.nt'))).toBe(true)
+      const node1Nt = readFileSync(join(ctx.workspace.confDir, 'node1', 'node.nt'), 'utf8')
+      const node1ObjNt = readFileSync(join(ctx.workspace.confDir, 'node1', 'obj.nt'), 'utf8')
+      const compact1Nt = readFileSync(join(ctx.workspace.confDir, 'compact1', 'node.nt'), 'utf8')
+      expect(node1Nt).toContain('peer_listen: anydb-1:9000')
+      expect(node1Nt).toContain('- anydb-1:9000')
+      expect(node1Nt).toContain('- anydb-1:9001')
+      expect(node1Nt).toContain('- 1@anydb-1:9002')
+      expect(node1ObjNt).toContain('- anydb-1:9001')
+      expect(compact1Nt).toContain('- anydb-1:9001')
+      expect(compact1Nt).not.toContain('- anydb-1:9000')
       expect(existsSync(ctx.workspace.overridePath)).toBe(true)
       const override = readFileSync(ctx.workspace.overridePath, 'utf8')
       expect(override).toContain('anydb-1:')
@@ -327,5 +349,88 @@ describe('docker/chaos/run.js', () => {
     const cmds = rig.calls.map((c) => c.cmd.join(' '))
     expect(cmds.some((c) => c.includes('down -v --remove-orphans'))).toBe(false)
     expect(existsSync(rig.getTempDir())).toBe(true)
+  })
+
+  test('parses --scenario if275 and --worker-cores/--shards without changing default parseArgs([])', () => {
+    expect(Object.keys(parseArgs([]))).toEqual([
+      'nodes',
+      'rounds',
+      'haCompact',
+      'keepOnFail',
+      'help',
+      'seed',
+      'project'
+    ])
+    expect(
+      parseArgs(['--scenario', 'if275', '--worker-cores', '2', '--shards=16'])
+    ).toEqual({
+      nodes: 3,
+      rounds: 100,
+      haCompact: false,
+      keepOnFail: false,
+      help: false,
+      seed: null,
+      project: null,
+      scenario: 'if275',
+      workerCores: 2,
+      shards: 16
+    })
+    expect(() => parseArgs(['--scenario', 'invalid'])).toThrow(/--scenario must be default or if275/)
+    expect(() => parseArgs(['--worker-cores', '0'])).toThrow(/--worker-cores must be a positive/)
+    expect(() => parseArgs(['--shards', '0'])).toThrow(/--shards must be a positive/)
+  })
+
+  test('if275 scenario configures 2 worker cores, 16 shards, 3 witnesses, and retained-volume restart', async () => {
+    const ws = createChaosWorkspace({
+      nodes: 3,
+      project: 'anydb_chaos_ws_if275',
+      workerCoreCnt: 2,
+      shardCount: 16
+    })
+    try {
+      const node1Nt = readFileSync(join(ws.confDir, 'node1', 'node.nt'), 'utf8')
+      expect(node1Nt).toContain('worker_core_cnt: 2')
+      expect(node1Nt).toContain('shard_count: 16')
+      expect(node1Nt).toContain('- 1@anydb-1:9002')
+      expect(node1Nt).toContain('- 2@anydb-2:9002')
+      expect(node1Nt).toContain('- 3@anydb-3:9002')
+    } finally {
+      if (existsSync(ws.tempDir)) rmSync(ws.tempDir, { recursive: true, force: true })
+    }
+
+    const rig = createMockRig({ logsOutput: 'all shards healthy' })
+    const res = await runChaos(
+      { nodes: 3, rounds: 10, scenario: 'if275', seed: 275, project: 'anydb_chaos_if275' },
+      { exec: rig.exec, clientFactory: rig.clientFactory }
+    )
+
+    expect(res.ok).toBe(true)
+    expect(res.scenario).toBe('if275')
+    expect(res.workerCoreCnt).toBe(2)
+    expect(res.shardCount).toBe(16)
+    expect(res.executedFaults.map((f) => f.kind)).toContain('cluster_restart')
+
+    const cmds = rig.calls.map((c) => c.cmd.join(' '))
+    expect(cmds.some((c) => c.includes('stop anydb-1 anydb-2 anydb-3'))).toBe(true)
+    expect(cmds.some((c) => c.includes('up -d --wait anydb-1 anydb-2 anydb-3'))).toBe(true)
+    expect(cmds.some((c) => c.includes('logs --no-color anydb-1 anydb-2 anydb-3'))).toBe(true)
+    expect(cmds[cmds.length - 1]).toContain('down -v --remove-orphans')
+    expect(existsSync(rig.getTempDir())).toBe(false)
+  })
+
+  test('if275 scenario fails loudly on unconfirmed read ceiling log signature and still cleans up', async () => {
+    const rig = createMockRig({
+      logsOutput: 'shard 15 read protection failed: unconfirmed read ceiling'
+    })
+    await expect(
+      runChaos(
+        { nodes: 3, rounds: 6, scenario: 'if275', seed: 276, project: 'anydb_chaos_if275_fail' },
+        { exec: rig.exec, clientFactory: rig.clientFactory }
+      )
+    ).rejects.toThrow(/unconfirmed read ceiling/)
+
+    const cmds = rig.calls.map((c) => c.cmd.join(' '))
+    expect(cmds[cmds.length - 1]).toContain('down -v --remove-orphans')
+    expect(existsSync(rig.getTempDir())).toBe(false)
   })
 })
