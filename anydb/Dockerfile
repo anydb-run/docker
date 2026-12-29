@@ -34,7 +34,12 @@ LABEL org.opencontainers.image.title="anydb" \
 COPY --from=builder --chmod=0755 /out/anydbd /usr/local/bin/anydbd
 COPY --from=builder --chmod=0755 /out/anydb /usr/local/bin/anydb
 WORKDIR /etc/anydb
-COPY --from=source --chmod=0644 docker/anydb/conf/ /etc/anydb/
+# Bake only the multi-file role configs; legacy single-file templates stay out.
+COPY --from=source --chmod=0644 \
+    docker/anydb/conf/node.nt \
+    docker/anydb/conf/obj.nt \
+    docker/anydb/conf/pg.nt \
+    /etc/anydb/
 COPY --chmod=0644 anydb/s3.nt /etc/anydb/
 
 EXPOSE 5432 9000 9187 9200/udp 9201/udp 9202/udp
