@@ -3,6 +3,7 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildAnydb } from '../lib/build/anydb.js'
 import { buildPg } from '../lib/build/pg.js'
+import { syncDockerHubReadme } from './dockerHubReadme.js'
 import { capture, ghOutputAppend, run } from './lib.js'
 import { releaseNeeded, tagDigest } from './pgRelease.js'
 import { sourcePlan } from './source.js'
@@ -48,6 +49,12 @@ if (platform === 'check') {
   const published = digest(latest)
   if (!published || (pg && digest(tag) !== published))
     throw new Error('Multi-platform tag verification failed')
+  await syncDockerHubReadme({
+    namespace: DOCKERHUB_NAMESPACE,
+    image: IMAGE,
+    username: process.env.DOCKERHUB_USERNAME || '',
+    token: process.env.DOCKERHUB_TOKEN || ''
+  })
 } else {
   if (!['linux/amd64', 'linux/arm64'].includes(platform)) throw new Error('Invalid platform')
   const { revision, sourceUrl, workerdUrl, workerdRevision } = sourcePlan(IMAGE)

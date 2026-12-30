@@ -1,4 +1,5 @@
-import { capture } from './lib.js'
+#!/usr/bin/env bun
+import { capture, ghOutputAppend } from './lib.js'
 
 const ANYDB_REPO_RE = /^(https:\/\/github\.com\/anydb-run\/anydb\.git)#([0-9a-f]{40})$/
 const WORKERD_REPO_RE = /^(https:\/\/github\.com\/anydb-run\/anydb-workerd\.git)#([0-9a-f]{40})$/
@@ -49,4 +50,13 @@ export function sourcePlan(image) {
   )
   if (code !== 0) throw new Error('Invalid Compose build plan')
   return parseSourcePlan(image, JSON.parse(stdout).services[image].build)
+}
+
+if (import.meta.main) {
+  const image = Bun.argv[2] || process.env.IMAGE
+  const { revision, workerdRevision } = sourcePlan(image)
+  ghOutputAppend({
+    anydb_sha: revision,
+    workerd_sha: workerdRevision
+  })
 }

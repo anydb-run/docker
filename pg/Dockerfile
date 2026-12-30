@@ -17,12 +17,16 @@ COPY --from=source type/core/int type/core/int
 COPY --from=source type/core/hash type/core/hash
 COPY --from=source alg/struct/Cargo.toml alg/struct/
 COPY --from=source alg/struct/vec_dist alg/struct/vec_dist
+COPY --from=source alg/hash/Cargo.toml alg/hash/
+COPY --from=source alg/hash/byte_hex alg/hash/byte_hex
+COPY --from=source alg/hash/crypto_base alg/hash/crypto_base
 COPY --from=source plugin/pgext plugin/pgext
 WORKDIR /src/plugin/pgext
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/plugin/pgext/target \
     cargo pgrx init --pg19 "/usr/lib/postgresql/19/bin/pg_config" && \
-    cargo pgrx package --pg-config "/usr/lib/postgresql/19/bin/pg_config" --out-dir /out
+    cargo pgrx package --pg-config "/usr/lib/postgresql/19/bin/pg_config" --out-dir /out && \
+    find /out -type f -name '*.so' -exec strip --strip-unneeded {} +
 
 FROM postgres:${PG_VERSION}-trixie
 COPY --from=build /out/ /

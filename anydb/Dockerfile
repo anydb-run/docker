@@ -39,6 +39,10 @@ RUN printf '%s\n' \
     'startup --output_user_root=/cache/bazel/root' \
     'common --repository_cache=/cache/bazel/repo' \
     'build --disk_cache=/cache/bazel/disk' \
+    'build --compilation_mode=opt' \
+    'build --copt=-O3' \
+    'build --copt=-g0' \
+    'build --strip=always' \
     > /etc/bazel.bazelrc
 
 WORKDIR /src
@@ -49,17 +53,19 @@ RUN rustup toolchain install --profile minimal --no-self-update
 COPY --from=workerd --exclude=target --exclude=bazel-* --exclude=.git --exclude=.env* . worker/workerd/
 COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=dist --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
 
-ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/cache/bazel \
     mkdir -p /cache/bazel/root /cache/bazel/repo /cache/bazel/disk && \
     target=$(rustc -vV | sed -n 's/^host: //p') && \
+    RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe" \
     cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv --features anydb_srv/worker_workerd -p anydb_cli && \
     mkdir -p /out && \
-    cp /src/target/"$target"/release/anydbd /out/anydbd && \
-    cp /src/target/"$target"/release/anydb /out/anydb && \
+    install -m 0755 /src/target/"$target"/release/anydbd /out/anydbd && \
+    install -m 0755 /src/target/"$target"/release/anydb /out/anydb && \
+    strip --strip-all --remove-section=.comment /out/anydbd /out/anydb && \
     ((cd /src/worker/workerd && bazel shutdown) || true)
 
 FROM gcr.io/distroless/cc-debian13:nonroot

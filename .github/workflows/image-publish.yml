@@ -19,6 +19,7 @@ env:
 
 jobs:
   build:
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -34,29 +35,62 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
+      - id: src
+        run: ./ci/source.js "${{ inputs.image }}"
       - uses: docker/setup-buildx-action@v4
-      - name: Cache Cargo registry and git
+      - name: Cache Cargo registry and git (pg)
+        if: inputs.image == 'pg'
         uses: actions/cache@v5
         with:
-          path: ~/.cache/anydb-docker/cargo
-          key: cargo-${{ inputs.image }}-${{ matrix.arch }}-${{ hashFiles('anydb/compose.yaml', 'pg/compose.yaml') }}
+          path: |
+            ~/.cache/anydb-docker/cargo/registry/index
+            ~/.cache/anydb-docker/cargo/registry/cache
+            ~/.cache/anydb-docker/cargo/git/db
+          key: cargo-pg-${{ matrix.arch }}-${{ steps.src.outputs.anydb_sha }}-${{ hashFiles('pg/Dockerfile.builder', 'pg/builder-run.sh') }}
           restore-keys: |
-            cargo-${{ inputs.image }}-${{ matrix.arch }}-
-      - name: Cache Cargo target directory
+            cargo-pg-${{ matrix.arch }}-
+      - name: Cache Cargo target directory (pg)
+        if: inputs.image == 'pg'
         uses: actions/cache@v5
         with:
           path: ~/.cache/anydb-docker/target
-          key: target-${{ inputs.image }}-${{ matrix.arch }}-${{ hashFiles('anydb/compose.yaml', 'pg/compose.yaml') }}
+          key: target-pg-${{ matrix.arch }}-${{ steps.src.outputs.anydb_sha }}-${{ hashFiles('pg/Dockerfile.builder', 'pg/builder-run.sh') }}
           restore-keys: |
-            target-${{ inputs.image }}-${{ matrix.arch }}-
-      - name: Cache Bazel disk and repository cache
+            target-pg-${{ matrix.arch }}-
+      - name: Cache Cargo registry and git (anydb)
         if: inputs.image == 'anydb'
         uses: actions/cache@v5
         with:
-          path: ~/.cache/anydb-docker/bazel
-          key: bazel-${{ matrix.arch }}-${{ hashFiles('anydb/compose.yaml', 'anydb/Dockerfile.builder') }}
+          path: |
+            ~/.cache/anydb-docker/cargo/registry/index
+            ~/.cache/anydb-docker/cargo/registry/cache
+            ~/.cache/anydb-docker/cargo/git/db
+          key: cargo-anydb-${{ matrix.arch }}-${{ steps.src.outputs.anydb_sha }}-${{ steps.src.outputs.workerd_sha }}-${{ hashFiles('anydb/Dockerfile.builder', 'anydb/builder-run.sh') }}
           restore-keys: |
-            bazel-${{ matrix.arch }}-
+            cargo-anydb-${{ matrix.arch }}-
+      - name: Cache Cargo target directory (anydb)
+        if: inputs.image == 'anydb'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/anydb-docker/target
+          key: target-anydb-${{ matrix.arch }}-${{ steps.src.outputs.anydb_sha }}-${{ steps.src.outputs.workerd_sha }}-${{ hashFiles('anydb/Dockerfile.builder', 'anydb/builder-run.sh') }}
+          restore-keys: |
+            target-anydb-${{ matrix.arch }}-
+      - name: Cache Bazel repository archive cache
+        if: inputs.image == 'anydb'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/anydb-docker/bazel/repo
+          key: bazel-repo-${{ steps.src.outputs.workerd_sha }}-${{ hashFiles('anydb/Dockerfile.builder') }}
+          restore-keys: |
+            bazel-repo-
+      - name: Cache Bazel disk cache
+        if: inputs.image == 'anydb'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/anydb-docker/bazel/disk-${{ matrix.arch }}
+          # Exact key only: avoids snowballing multi-GB disk caches across workerd revisions.
+          key: bazel-disk-${{ matrix.arch }}-${{ steps.src.outputs.workerd_sha }}-${{ hashFiles('anydb/Dockerfile.builder') }}
       - if: ${{ !inputs.export_only }}
         uses: docker/login-action@v4
         with:
@@ -64,6 +98,12 @@ jobs:
           password: ${{ secrets.token }}
       - id: build
         run: ./ci/imagePublish.js "${{ matrix.platform }}"
+      - name: Fix cache ownership before saving
+        if: always()
+        run: |
+          if [ -d ~/.cache/anydb-docker ]; then
+            sudo chown -R "$(id -u):$(id -g)" ~/.cache/anydb-docker
+          fi
 
       - if: inputs.export_only
         uses: actions/upload-artifact@v7
@@ -91,3 +131,5 @@ jobs:
         env:
           AMD64: ${{ needs.build.outputs.amd64 }}
           ARM64: ${{ needs.build.outputs.arm64 }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.token }}

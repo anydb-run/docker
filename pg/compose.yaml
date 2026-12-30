@@ -7,7 +7,7 @@ services:
       context: ..
       dockerfile: pg/Dockerfile
       additional_contexts:
-        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#f1bc84e797ed652c7cfa4a71b12671de3cc36a55}
+        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#5c4dbbd98c793af3bdde66ae939e3f3342179ff4}
     environment:
       POSTGRES_DB: anydb
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-${ANYDB_POSTGRESQL_PASSWORD:?set POSTGRES_PASSWORD}}

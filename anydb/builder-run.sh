@@ -12,7 +12,12 @@ mkdir -p \
 
 export CARGO_HOME=/cache/cargo
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
+else
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+fi
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
 
 # Sync source trees into native Linux /work/src without modifying host checkouts.
 rsync -a --delete \
@@ -73,6 +78,8 @@ cargo build \
 
 install -m 0755 "/cache/target/${target}/release/anydbd" /out/anydbd
 install -m 0755 "/cache/target/${target}/release/anydb" /out/anydb
+# Strip C++ symbols pulled in from static libanydb_workerd.a while keeping .note.ABI-tag.
+strip --strip-all --remove-section=.comment /out/anydbd /out/anydb
 
 # Shut down the Bazel daemon cleanly so no stale locks remain in /work/bazel-root.
 (cd /work/src/worker/workerd && bazel shutdown) || true

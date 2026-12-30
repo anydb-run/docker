@@ -51,6 +51,10 @@ RUN printf '%s\n' \
     'startup --output_user_root=/work/bazel-root' \
     'common --repository_cache=/cache/bazel/repo' \
     'build --disk_cache=/cache/bazel/disk' \
+    'build --compilation_mode=opt' \
+    'build --copt=-O3' \
+    'build --copt=-g0' \
+    'build --strip=always' \
     > /etc/bazel.bazelrc
 
 COPY --chmod=0755 anydb/builder-run.sh /usr/local/bin/anydb-docker-build
