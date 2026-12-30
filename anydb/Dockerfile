@@ -61,7 +61,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /cache/bazel/root /cache/bazel/repo /cache/bazel/disk && \
     target=$(rustc -vV | sed -n 's/^host: //p') && \
     RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe" \
-    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv --features anydb_srv/worker_workerd -p anydb_cli && \
+    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target -Z build-std=std,panic_abort --release -p anydb_srv --features anydb_srv/worker_workerd -p anydb_cli && \
     mkdir -p /out && \
     install -m 0755 /src/target/"$target"/release/anydbd /out/anydbd && \
     install -m 0755 /src/target/"$target"/release/anydb /out/anydb && \

@@ -70,7 +70,6 @@ cargo build \
   --target "${target}" \
   --manifest-path /work/src/app/Cargo.toml \
   --target-dir /cache/target \
-  --locked \
   -Z build-std=std,panic_abort \
   --release \
   -p anydb_srv --features anydb_srv/worker_workerd \
