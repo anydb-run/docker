@@ -26,6 +26,8 @@ rsync -a --delete \
   --exclude='target' \
   --exclude='**/target' \
   --exclude='/worker/workerd' \
+  --include='**/src/i18n' \
+  --include='**/src/i18n/**' \
   --exclude='i18n' \
   --exclude='.env*' \
   --exclude='**/.env*' \

@@ -80,7 +80,7 @@ jobs:
         if: inputs.image == 'anydb'
         uses: actions/cache@v5
         with:
-          path: ~/.cache/anydb-docker/bazel/repo
+          path: ~/.cache/anydb-docker/bazel/repo/content_addressable
           key: bazel-repo-${{ steps.src.outputs.workerd_sha }}-${{ hashFiles('anydb/Dockerfile.builder') }}
           restore-keys: |
             bazel-repo-

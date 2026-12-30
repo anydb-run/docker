@@ -69,7 +69,7 @@ GitHub Actions 工作流 `Docker Hub` 复用同一套 `lib/build/` 构建器与 
 
 - `pg` 与 `anydb` 缓存完全隔离，通过 `ci/source.js` 输出上游提交号作为键。
 - Cargo 仅缓存压缩索引与包（`registry/index`、`registry/cache`、`git/db`）以及 `target/`。
-- `anydb` 的 `bazel/disk-<arch>` 仅按 `workerd` 提交号与 `anydb/Dockerfile.builder` 精确命中，避免跨版本滚雪球膨胀；`bazel/repo` 支持前缀回退。
+- `anydb` 的 `bazel/disk-<arch>` 仅按 `workerd` 提交号与 `anydb/Dockerfile.builder` 精确命中，避免跨版本滚雪球膨胀；`bazel/repo/content_addressable` 仅缓存下载归档（跳过膨胀的 `contents/`）并支持前缀回退。
 - 构建器镜像启用 BuildKit `type=gha` 缓存，并在构建后通过 `chown` 修复目录归属以确保缓存保存成功。
 
 构建并验证 `linux/amd64` 与 `linux/arm64` 双架构镜像后，合并清单并自动通过 `ci/dockerHubReadme.js` 将 `anydb/README.md` 与 `pg/README.md` 同步到 Docker Hub 仓库首页与简介（包含目录挂载、运行用户、环境变量与密码配置）。也可在本机配置凭据后单独运行：
