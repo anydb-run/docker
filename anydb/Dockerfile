@@ -1,22 +1,66 @@
 FROM rustlang/rust:nightly-trixie AS builder
 
+ARG TARGETARCH
+ARG BAZEL_VERSION=9.4.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    patch \
+    unzip \
+    xz-utils \
+    python3 \
+    pkg-config \
+    libssl-dev \
+    clang \
+    lld \
+    libtinfo6 \
+    zlib1g \
+    bzip2 \
+    file \
+    procps \
+    findutils \
+    binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) bazel_arch=x86_64 ;; \
+      arm64) bazel_arch=arm64 ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      -o /usr/local/bin/bazel \
+      "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VERSION}/bazel-${BAZEL_VERSION}-linux-${bazel_arch}"; \
+    chmod 0755 /usr/local/bin/bazel
+
+RUN printf '%s\n' \
+    'startup --output_user_root=/cache/bazel/root' \
+    'common --repository_cache=/cache/bazel/repo' \
+    'build --disk_cache=/cache/bazel/disk' \
+    > /etc/bazel.bazelrc
+
 WORKDIR /src
 COPY --from=source rust-toolchain.toml ./
 RUN rustup toolchain install --profile minimal --no-self-update
 
-# Cargo resolves the optional workerd path even for the default server.
-COPY --from=workerd --exclude=target --exclude=.git --exclude=.env* . worker/workerd/anydb/rs/
+# Copy the full workerd tree so worker_workerd builds and links libanydb_workerd.a.
+COPY --from=workerd --exclude=target --exclude=bazel-* --exclude=.git --exclude=.env* . worker/workerd/
 COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=dist --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
 
 ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Keep compiled artifacts scoped to the source layer.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/cache/bazel \
+    mkdir -p /cache/bazel/root /cache/bazel/repo /cache/bazel/disk && \
     target=$(rustc -vV | sed -n 's/^host: //p') && \
-    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv -p anydb_cli && \
+    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv --features anydb_srv/worker_workerd -p anydb_cli && \
     mkdir -p /out && \
     cp /src/target/"$target"/release/anydbd /out/anydbd && \
-    cp /src/target/"$target"/release/anydb /out/anydb
+    cp /src/target/"$target"/release/anydb /out/anydb && \
+    ((cd /src/worker/workerd && bazel shutdown) || true)
 
 FROM gcr.io/distroless/cc-debian13:nonroot
 

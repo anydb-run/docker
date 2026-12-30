@@ -1,7 +1,11 @@
 #!/usr/bin/env bun
+import { mkdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { buildAnydb } from '../lib/build/anydb.js'
+import { buildPg } from '../lib/build/pg.js'
 import { capture, ghOutputAppend, run } from './lib.js'
-import { sourcePlan } from './source.js'
 import { releaseNeeded, tagDigest } from './pgRelease.js'
+import { sourcePlan } from './source.js'
 
 const { IMAGE, PG_VERSION, DOCKERHUB_NAMESPACE, EXPORT_ONLY, RUNNER_TEMP } = process.env,
   platform = Bun.argv[2],
@@ -17,6 +21,14 @@ const { IMAGE, PG_VERSION, DOCKERHUB_NAMESPACE, EXPORT_ONLY, RUNNER_TEMP } = pro
   byDigest = (value) => {
     if (!/^sha256:[a-f0-9]{64}$/.test(value)) throw new Error('Missing image digest')
     return repo + '@' + value
+  },
+  checkoutPinned = async (dest, url, sha) => {
+    rmSync(dest, { recursive: true, force: true })
+    mkdirSync(dest, { recursive: true })
+    await run(['git', 'init', '-q', dest])
+    await run(['git', '-C', dest, 'remote', 'add', 'origin', url])
+    await run(['git', '-C', dest, 'fetch', '--depth', '1', 'origin', sha])
+    await run(['git', '-C', dest, 'checkout', '-q', 'FETCH_HEAD'])
   }
 
 if (process.env.GITHUB_ACTIONS !== 'true' || !/^[a-z0-9][a-z0-9_-]+$/.test(DOCKERHUB_NAMESPACE || ''))
@@ -38,17 +50,37 @@ if (platform === 'check') {
     throw new Error('Multi-platform tag verification failed')
 } else {
   if (!['linux/amd64', 'linux/arm64'].includes(platform)) throw new Error('Invalid platform')
-  const { revision, args } = sourcePlan(IMAGE)
+  const { revision, sourceUrl, workerdUrl, workerdRevision } = sourcePlan(IMAGE)
   const arch = platform.split('/')[1]
   const meta = RUNNER_TEMP + '/image.json'
   const local = 'anydb-build/' + IMAGE + ':' + arch
-  const build = ['docker', 'buildx', 'build', '--platform', platform, ...args,
-    '--build-arg', (pg ? 'PG_VERSION=' + PG_VERSION : 'REVISION=' + revision),
-    '--label', 'org.opencontainers.image.revision=' + revision]
+  const srcRoot = join(RUNNER_TEMP, 'src')
+  const sourceDir = join(srcRoot, 'anydb')
+  const workerdDir = join(srcRoot, 'workerd')
+  await checkoutPinned(sourceDir, sourceUrl, revision)
+  if (!pg) await checkoutPinned(workerdDir, workerdUrl, workerdRevision)
+
   const exporting = EXPORT_ONLY === 'true'
-  const output = exporting ? ['--load', '-t', local] : ['--metadata-file', meta, '--output',
-    'type=image,name=' + repo + ',push-by-digest=true,name-canonical=true,push=true']
-  await run([...build, ...output, '.'])
+  const tags = exporting ? [local] : []
+  const outputArgs = exporting
+    ? ['--load']
+    : ['--output', 'type=image,name=' + repo + ',push-by-digest=true,name-canonical=true,push=true']
+  const common = {
+    sourceDir,
+    platform,
+    tags,
+    revision,
+    metadataFile: exporting ? '' : meta,
+    outputArgs,
+    ghaCache: true,
+    runnerTemp: RUNNER_TEMP
+  }
+  if (pg) {
+    await buildPg({ ...common, pgVersion: PG_VERSION })
+  } else {
+    await buildAnydb({ ...common, workerdDir })
+  }
+
   const id = exporting ? null : (await Bun.file(meta).json())['containerimage.digest']
   const image = exporting ? local : byDigest(id)
   if (!exporting) await run(['docker', 'pull', '--platform', platform, image])

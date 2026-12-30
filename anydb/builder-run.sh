@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p \
+  /work/src \
+  /work/bazel-root \
+  /cache/target \
+  /cache/cargo \
+  /cache/bazel/disk \
+  /cache/bazel/repo \
+  /out
+
+export CARGO_HOME=/cache/cargo
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+
+# Sync source trees into native Linux /work/src without modifying host checkouts.
+rsync -a --delete \
+  --exclude='.git' \
+  --exclude='**/.git' \
+  --exclude='target' \
+  --exclude='**/target' \
+  --exclude='/worker/workerd' \
+  --exclude='i18n' \
+  --exclude='.env*' \
+  --exclude='**/.env*' \
+  --exclude='node_modules' \
+  --exclude='**/node_modules' \
+  --exclude='.codegraph' \
+  --exclude='**/.codegraph' \
+  --exclude='/dist' \
+  --exclude='/docker' \
+  --exclude='/issue' \
+  --exclude='/sh' \
+  --exclude='/skill' \
+  --exclude='.cargo/credentials*' \
+  --exclude='**/.cargo/credentials*' \
+  /src-anydb/ /work/src/
+
+mkdir -p /work/src/worker/workerd
+rsync -a --delete \
+  --exclude='.git' \
+  --exclude='target' \
+  --exclude='**/target' \
+  --exclude='/bazel-*' \
+  --exclude='.env*' \
+  --exclude='**/.env*' \
+  --exclude='node_modules' \
+  --exclude='**/node_modules' \
+  --exclude='.codegraph' \
+  --exclude='**/.codegraph' \
+  --exclude='.cargo/credentials*' \
+  --exclude='**/.cargo/credentials*' \
+  /src-workerd/ /work/src/worker/workerd/
+
+# Ensure the toolchain declared by rust-toolchain.toml is ready with rust-src.
+cd /work/src
+if ! rustup component list --installed 2>/dev/null | grep -q '^rust-src'; then
+  rustup toolchain install --profile minimal --no-self-update
+  rustup component add rust-src
+fi
+
+target="$(rustc -vV | sed -n 's/^host: //p')"
+cargo build \
+  --target "${target}" \
+  --manifest-path /work/src/app/Cargo.toml \
+  --target-dir /cache/target \
+  --locked \
+  -Z build-std=std,panic_abort \
+  --release \
+  -p anydb_srv --features anydb_srv/worker_workerd \
+  -p anydb_cli
+
+install -m 0755 "/cache/target/${target}/release/anydbd" /out/anydbd
+install -m 0755 "/cache/target/${target}/release/anydb" /out/anydb
+
+# Shut down the Bazel daemon cleanly so no stale locks remain in /work/bazel-root.
+(cd /work/src/worker/workerd && bazel shutdown) || true

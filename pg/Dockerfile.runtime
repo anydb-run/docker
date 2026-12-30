@@ -1,0 +1,4 @@
+ARG PG_VERSION=19
+FROM postgres:${PG_VERSION}-trixie
+COPY --from=ext / /
+COPY pg/initdb/ /docker-entrypoint-initdb.d/
