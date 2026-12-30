@@ -3,14 +3,8 @@ name: Docker Hub
 on:
   schedule:
     - cron: '27 4 * * 1'
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
-      image:
-        type: choice
-        options: [both, pg, anydb]
-        default: both
       export_only:
         description: Build tested archives for local Docker Hub publication
         type: boolean
@@ -31,7 +25,7 @@ jobs:
       - run: ./ci/dateUpdate.js --push
 
   check:
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.image != 'anydb')
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.pg.outputs.version }}
@@ -61,17 +55,7 @@ jobs:
     if: needs.check.outputs.published != 'true'
     uses: ./.github/workflows/image-publish.yml
     with:
-      image: pg
       export_only: ${{ inputs.export_only || false }}
       version: ${{ needs.check.outputs.version }}
-    secrets:
-      token: ${{ secrets.DOCKERHUB_TOKEN }}
-
-  anydb:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.image != 'pg')
-    uses: ./.github/workflows/image-publish.yml
-    with:
-      image: anydb
-      export_only: ${{ inputs.export_only || false }}
     secrets:
       token: ${{ secrets.DOCKERHUB_TOKEN }}

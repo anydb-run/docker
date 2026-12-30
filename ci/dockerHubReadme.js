@@ -8,8 +8,6 @@ import { ROOT_DIR } from '../lib/path.js'
 const MAX_BYTES = 25000
 
 export const SHORT_DESC = {
-  anydb:
-    'Multi-protocol distributed database (PostgreSQL, S3, embedded Workers) on Debian glibc distroless',
   pg: 'PostgreSQL 19 with pre-installed anydb_pgext (unsigned ints, vector, hash16, hash32)'
 }
 
