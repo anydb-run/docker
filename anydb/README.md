@@ -2,7 +2,7 @@
 
 Multi-protocol distributed database powered by symmetric storage and hio, packaged on Debian 13 glibc (`gcr.io/distroless/cc-debian13:nonroot`) for full native performance and a minimal attack surface.
 
-Includes PostgreSQL-compatible SQL, S3-compatible object storage, an embedded Cloudflare-compatible Workers runtime (`workerd`), and HTTP health and metrics endpoints in a single `anydbd` binary.
+Includes PostgreSQL-compatible SQL, Valkey-compatible KV protocol, S3-compatible object storage, an embedded Cloudflare-compatible Workers runtime (`workerd`), and HTTP health and metrics endpoints in a single `anydbd` binary.
 
 - Source: https://github.com/anydb-run/anydb
 - Docker orchestration: https://github.com/anydb-run/docker
@@ -18,6 +18,7 @@ chown 65532:65532 ./data/anydb
 docker run -d --name anydb \
   -e ANYDB_POSTGRESQL_PASSWORD="change-me" \
   -p 127.0.0.1:5432:5432 \
+  -p 127.0.0.1:6379:6379 \
   -p 127.0.0.1:9000:9000 \
   -p 127.0.0.1:9187:9187 \
   -v "$(pwd)/data/anydb:/var/lib/anydb" \
@@ -33,11 +34,17 @@ docker run -d --name anydb \
   --user "$(id -u):$(id -g)" \
   -e ANYDB_POSTGRESQL_PASSWORD="change-me" \
   -p 127.0.0.1:5432:5432 \
+  -p 127.0.0.1:6379:6379 \
   -p 127.0.0.1:9000:9000 \
   -p 127.0.0.1:9187:9187 \
   -v "$(pwd)/data/anydb:/var/lib/anydb" \
   anydb/anydb:latest
 ```
+
+- `5432`: PostgreSQL wire protocol (`anydb` user and database)
+- `6379`: Valkey-compatible KV protocol (Redis clients; authenticate with tenant resource ID and `adb1` token)
+- `9000`: S3-compatible object storage API (SigV4 signed requests required; anonymous access returns `403 AccessDenied`)
+- `9187`: Admin HTTP endpoints (`/livez`, `/healthz`, `/metrics`, and admin API)
 
 ## Docker Compose
 
@@ -49,6 +56,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:5432:5432"
+      - "127.0.0.1:6379:6379"
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9187:9187"
     environment:
@@ -63,7 +71,7 @@ services:
 ## Persistent Storage and Mounts
 
 - `/var/lib/anydb`: Persistent data directory for SQL, KV, and object storage segments. Always mount this path to a host directory or named volume so data survives container upgrades.
-- `/etc/anydb`: Configuration directory containing `node.nt`, `obj.nt`, `pg.nt`, and `s3.nt`. Mount individual files (for example `./s3.nt:/etc/anydb/s3.nt:ro`) or override the whole directory with read-only config files.
+- `/etc/anydb`: Configuration directory containing `node.nt`, `obj.nt`, `pg.nt`, `s3.nt`, and `valkey.nt`. Mount individual files (for example `./s3.nt:/etc/anydb/s3.nt:ro` or `./valkey.nt:/etc/anydb/valkey.nt:ro`) or override the whole directory with read-only config files.
 
 ## Running User and Permissions
 
@@ -82,10 +90,11 @@ To customize listen addresses, worker core counts, or storage layout, mount your
 
 ## Exposed Ports
 
-- `5432`: PostgreSQL wire protocol
-- `9000`: S3-compatible object storage API (signed requests required; anonymous access returns `403 AccessDenied`)
-- `9187`: Admin HTTP endpoints (`/livez`, `/healthz`, `/metrics`)
-- `9200-9202/udp`: Cluster peer transport
+- `5432`: PostgreSQL wire protocol (`anydb` user and database)
+- `6379`: Valkey-compatible KV protocol (Redis clients; authenticate with tenant resource ID and `adb1` token)
+- `9000`: S3-compatible object storage API (SigV4 signed requests required; anonymous access returns `403 AccessDenied`)
+- `9187`: Admin HTTP endpoints (`/livez`, `/healthz`, `/metrics`, and admin API)
+- `9200-9202/udp`: Cluster inter-node QUIC transport
 
 ## Verify
 

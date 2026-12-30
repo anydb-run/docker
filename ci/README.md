@@ -3,7 +3,7 @@
 在仓库根目录运行 `./up.js anydb.dev`。首次启动会在缺少 `.env` 时生成随机密码，已有文件保持不变。用 `./down.js` 停止服务。只有启动成功才更新 `.pre`，下次可直接执行 `./up.js`。首次使用或缓存失效时必须提供目录名。
 
 - `pg` 使用 `anydb/pg`，本机端口为 45432。空数据卷初始化时在 `anydb` 库执行 `CREATE EXTENSION IF NOT EXISTS anydb_pgext`。已有卷不会重新初始化，需按需在目标库手动执行该语句。
-- `anydb` 使用 `anydb/anydb`，本机 PostgreSQL、S3 和管理端口依次为 5432、9000 和 9187，数据保存在 `data/anydb`。
+- `anydb` 使用 `anydb/anydb`，本机 PostgreSQL、Valkey、S3 和管理端口依次为 5432、6379、9000 和 9187，数据保存在 `data/anydb`。
 - `anydb.dev` 的项目名为 `anydb-pg-dev`，可与内核仓库的单机环境 `anydb-dev` 同时运行。AnyDB 数据保存在 `data/anydb.dev`，可用 `DEV_ANYDB_DATA` 指定绝对路径。原生 PostgreSQL 使用独立卷 `anydb-pg-dev_pg_data`。从旧项目迁移时，原卷 `anydb-dev_pg_data` 不会自动挂载或删除。
 - `dev.js` 仍可单独启动旧版管理面板。`down.js --clean` 只删除所选项目的命名卷，保留宿主机绑定目录。
 
@@ -44,6 +44,7 @@
 | --- | --- | --- |
 | PostgreSQL | `127.0.0.1:55432` | `DEV_PG_PORT` |
 | AnyDB 的 PostgreSQL 接口 | `127.0.0.1:55433` | `DEV_ANYDB_PORT` |
+| AnyDB 的 Valkey 接口 | `127.0.0.1:56379` | `DEV_ANYDB_VALKEY_PORT` |
 | AnyDB 的 S3 接口 | `http://127.0.0.1:59000` | `DEV_ANYDB_S3_PORT` |
 | AnyDB 健康检查及指标 | `http://127.0.0.1:59187` | `DEV_ANYDB_ADMIN_PORT` |
 

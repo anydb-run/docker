@@ -8,6 +8,7 @@ services:
     networks: [anydb-net]
     ports:
       - "127.0.0.1:${ANYDB_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${ANYDB_VALKEY_PORT:-6379}:6379"
       - "127.0.0.1:${ANYDB_S3_PORT:-9000}:9000"
       - "127.0.0.1:${ANYDB_ADMIN_PORT:-9187}:9187"
     environment:

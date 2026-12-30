@@ -20,6 +20,7 @@ const dir = mkdtempSync(join(tmpdir(), 'anydb-')),
     PG_PORT: '0',
     DEV_PG_PORT: '0',
     DEV_ANYDB_PORT: '0',
+    DEV_ANYDB_VALKEY_PORT: '0',
     DEV_ANYDB_S3_PORT: '0',
     DEV_ANYDB_ADMIN_PORT: '0'
   },
