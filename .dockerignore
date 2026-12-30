@@ -1,3 +1,5 @@
 **
 !pg/initdb/**
+!pg/builder-run.sh
 !anydb/s3.nt
+!anydb/builder-run.sh
