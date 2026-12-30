@@ -7,7 +7,7 @@ services:
       context: ..
       dockerfile: anydb/Dockerfile
       additional_contexts:
-        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#892e81954d4dce5aa4b3d4b2fc83226e8a2fd4d0}
+        source: ${ANYDB_SOURCE:-https://github.com/anydb-run/anydb.git#0fba03d8ade374f56a63574e8c272d618695e564}
         workerd: ${WORKERD_SOURCE:-https://github.com/anydb-run/anydb-workerd.git#61d13418e225d5c74039a522fee594f83e3f43e0}
     user: "${STORAGE_USER:-65532:65532}"
     restart: unless-stopped
