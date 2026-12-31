@@ -21,6 +21,32 @@ COPY --from=source alg/hash/Cargo.toml alg/hash/
 COPY --from=source alg/hash/byte_hex alg/hash/byte_hex
 COPY --from=source alg/hash/crypto_base alg/hash/crypto_base
 COPY --from=source plugin/pgext plugin/pgext
+RUN printf '%s\n' \
+    '[workspace]' \
+    'resolver = "2"' \
+    'members = ["spi/hash"]' \
+    'exclude = ["alg", "plugin", "type"]' \
+    '' \
+    '[workspace.lints.rust]' \
+    'unsafe_op_in_unsafe_fn = "deny"' \
+    'unused_unsafe = "deny"' \
+    '' \
+    '[workspace.lints.clippy]' \
+    'disallowed_types = "deny"' \
+    'disallowed_methods = "deny"' \
+    'disallowed_macros = "deny"' \
+    'undocumented_unsafe_blocks = "deny"' \
+    'absolute_paths = "deny"' \
+    'ptr_as_ptr = "deny"' \
+    'ptr_cast_constness = "deny"' \
+    'ref_as_ptr = "deny"' \
+    'borrow_as_ptr = "deny"' \
+    'as_ptr_cast_mut = "deny"' \
+    'cast_ptr_alignment = "deny"' \
+    'transmute_ptr_to_ptr = "deny"' \
+    'useless_transmute = "deny"' \
+    'transmutes_expressible_as_ptr_casts = "deny"' \
+    > /src/Cargo.toml
 WORKDIR /src/plugin/pgext
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/plugin/pgext/target \

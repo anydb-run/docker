@@ -30,6 +30,42 @@ rsync -a --delete --exclude='target' /src-anydb/alg/hash/byte_hex/ /work/src/alg
 rsync -a --delete --exclude='target' /src-anydb/alg/hash/crypto_base/ /work/src/alg/hash/crypto_base/
 rsync -a --delete --exclude='target' /src-anydb/plugin/pgext/ /work/src/plugin/pgext/
 
+# Provide a minimal root workspace manifest so spi/hash resolves [lints] workspace = true
+# without referencing uncopied workspace members, preserving mtime across unchanged builds.
+tmp_manifest="$(mktemp)"
+cat <<'EOF' > "${tmp_manifest}"
+[workspace]
+resolver = "2"
+members = ["spi/hash"]
+exclude = ["alg", "plugin", "type"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+EOF
+chmod 0644 "${tmp_manifest}"
+if ! cmp -s "${tmp_manifest}" /work/src/Cargo.toml; then
+  mv "${tmp_manifest}" /work/src/Cargo.toml
+else
+  rm -f "${tmp_manifest}"
+fi
+
 rm -rf /out/*
 cd /work/src/plugin/pgext
 cargo pgrx package --pg-config "${pg_config}" --out-dir /out
