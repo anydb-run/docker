@@ -6,20 +6,21 @@ x-anydb-common: &anydb-common
     additional_contexts:
       source: ${ANYDB_SOURCE:-../../anydb}
       workerd: ${WORKERD_SOURCE:-../../anydb/worker/workerd/anydb/rs}
-  user: "${CHAOS_USER:-65532:65532}"
+  user: '${CHAOS_USER:-65532:65532}'
   init: true
-  restart: "no"
+  restart: 'no'
   stop_grace_period: 15s
   networks:
-    - chaos-net
-  entrypoint: ["/usr/local/bin/anydbd"]
-  command: ["--conf-dir", "/etc/anydb"]
+    chaos-net: {}
+  entrypoint: ['/usr/local/bin/anydbd']
+  command: ['--conf-dir', '/etc/anydb']
   ports:
-    - "127.0.0.1::5432"
-    - "127.0.0.1::9000"
-    - "127.0.0.1::9187"
+    - '127.0.0.1::5432'
+    - '127.0.0.1::9000'
+    - '127.0.0.1::9010'
+    - '127.0.0.1::9187'
   healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9187/healthz"]
+    test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:9187/healthz']
     interval: 2s
     timeout: 3s
     retries: 45
@@ -58,7 +59,7 @@ services:
 
   anydb-4:
     <<: *anydb-common
-    profiles: ["five"]
+    profiles: ['five']
     hostname: anydb-4
     volumes:
       - type: bind
@@ -69,7 +70,7 @@ services:
 
   anydb-5:
     <<: *anydb-common
-    profiles: ["five"]
+    profiles: ['five']
     hostname: anydb-5
     volumes:
       - type: bind
@@ -81,17 +82,17 @@ services:
   compact-1:
     image: ${ANYDB_CHAOS_IMAGE:-anydb/chaos:latest}
     hostname: compact-1
-    user: "${CHAOS_USER:-65532:65532}"
+    user: '${CHAOS_USER:-65532:65532}'
     init: true
-    restart: "no"
+    restart: 'no'
     stop_grace_period: 15s
     networks:
-      - chaos-net
+      chaos-net: {}
     depends_on:
       anydb-1:
         condition: service_healthy
-    entrypoint: ["/usr/local/bin/anydb-compactd"]
-    command: ["--conf-dir", "/etc/anydb"]
+    entrypoint: ['/usr/local/bin/anydb-compactd']
+    command: ['--conf-dir', '/etc/anydb']
     volumes:
       - type: bind
         source: ${CHAOS_CONF_DIR:-./conf}/compact1
@@ -99,7 +100,7 @@ services:
         read_only: true
       - compact1_data:/var/lib/anydb-compact
     healthcheck:
-      test: ["CMD", "/usr/local/bin/anydb-compactd", "--conf-dir", "/etc/anydb", "--check"]
+      test: ['CMD', '/usr/local/bin/anydb-compactd', '--conf-dir', '/etc/anydb', '--check']
       interval: 3s
       timeout: 5s
       retries: 30
@@ -107,19 +108,19 @@ services:
 
   compact-2:
     image: ${ANYDB_CHAOS_IMAGE:-anydb/chaos:latest}
-    profiles: ["ha-compact"]
+    profiles: ['ha-compact']
     hostname: compact-2
-    user: "${CHAOS_USER:-65532:65532}"
+    user: '${CHAOS_USER:-65532:65532}'
     init: true
-    restart: "no"
+    restart: 'no'
     stop_grace_period: 15s
     networks:
-      - chaos-net
+      chaos-net: {}
     depends_on:
       anydb-1:
         condition: service_healthy
-    entrypoint: ["/usr/local/bin/anydb-compactd"]
-    command: ["--conf-dir", "/etc/anydb"]
+    entrypoint: ['/usr/local/bin/anydb-compactd']
+    command: ['--conf-dir', '/etc/anydb']
     volumes:
       - type: bind
         source: ${CHAOS_CONF_DIR:-./conf}/compact2
@@ -127,7 +128,7 @@ services:
         read_only: true
       - compact2_data:/var/lib/anydb-compact
     healthcheck:
-      test: ["CMD", "/usr/local/bin/anydb-compactd", "--conf-dir", "/etc/anydb", "--check"]
+      test: ['CMD', '/usr/local/bin/anydb-compactd', '--conf-dir', '/etc/anydb', '--check']
       interval: 3s
       timeout: 5s
       retries: 30

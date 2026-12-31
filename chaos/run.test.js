@@ -1,7 +1,9 @@
 // Offline unit tests for docker/chaos/run.js (P05 + UL1_05).
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createHash, createHmac, pbkdf2Sync } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { isIPv4, createServer } from 'node:net'
 import { join } from 'node:path'
 import {
   bytesEqual,
@@ -14,7 +16,10 @@ import {
 import {
   COMPOSE_PATH,
   createChaosWorkspace,
+  createContainerProbeClient,
+  deriveChaosSubnet,
   parseArgs,
+  pgQuery,
   profileArgsForOptions,
   runChaos
 } from './run.js'
@@ -96,7 +101,7 @@ const createMockRig = ({
     return {
       async waitReady() {},
       async nodeBootInfo({ node }) {
-        return { bootId: bootIds.get(node) ?? 1, catchupMs: 45 }
+        return { bootId: bootIds.get(node) ?? 1 }
       },
       async write({ op, key, value, expected, hasExpected, generation, seq }) {
         if (generation < currentGen) {
@@ -214,10 +219,7 @@ describe('docker/chaos/run.js', () => {
 
   test('computes compose profiles for 3/5 nodes and ha-compact', () => {
     expect(profileArgsForOptions({ nodes: 3, haCompact: false })).toEqual([])
-    expect(profileArgsForOptions({ nodes: 5, haCompact: false })).toEqual([
-      '--profile',
-      'five'
-    ])
+    expect(profileArgsForOptions({ nodes: 5, haCompact: false })).toEqual(['--profile', 'five'])
     expect(profileArgsForOptions({ nodes: 5, haCompact: true })).toEqual([
       '--profile',
       'five',
@@ -229,24 +231,69 @@ describe('docker/chaos/run.js', () => {
   test('runs 3-node chaos cycle with fault hooks and tears down on pass', async () => {
     const rig = createMockRig()
     let inspectedConf = false
+    let capturedServiceIps = null
     const wrappedFactory = (ctx) => {
+      const { serviceIps, subnet } = ctx.workspace
+      capturedServiceIps = serviceIps
+      expect(isIPv4(serviceIps['anydb-1'])).toBe(true)
+      expect(isIPv4(serviceIps['anydb-2'])).toBe(true)
+      expect(isIPv4(serviceIps['anydb-3'])).toBe(true)
+      expect(isIPv4(serviceIps['compact-1'])).toBe(true)
+      expect(subnet).toMatch(/^10\.(24\d|25[0-4])\.\d{1,3}\.0\/24$/)
+
       expect(existsSync(join(ctx.workspace.confDir, 'node1', 'node.nt'))).toBe(true)
       expect(existsSync(join(ctx.workspace.confDir, 'node3', 'pg.nt'))).toBe(true)
+      expect(existsSync(join(ctx.workspace.confDir, 'node1', 's3.nt'))).toBe(true)
+      expect(existsSync(join(ctx.workspace.confDir, 'node3', 's3.nt'))).toBe(true)
+      expect(existsSync(join(ctx.workspace.confDir, 'compact1', 's3.nt'))).toBe(false)
       expect(existsSync(join(ctx.workspace.confDir, 'compact1', 'compact.nt'))).toBe(true)
       const node1Nt = readFileSync(join(ctx.workspace.confDir, 'node1', 'node.nt'), 'utf8')
+      const node1S3Nt = readFileSync(join(ctx.workspace.confDir, 'node1', 's3.nt'), 'utf8')
       const node1ObjNt = readFileSync(join(ctx.workspace.confDir, 'node1', 'obj.nt'), 'utf8')
       const compact1Nt = readFileSync(join(ctx.workspace.confDir, 'compact1', 'node.nt'), 'utf8')
-      expect(node1Nt).toContain('peer_listen: anydb-1:9000')
-      expect(node1Nt).toContain('- anydb-1:9000')
-      expect(node1Nt).toContain('- anydb-1:9001')
-      expect(node1Nt).toContain('- 1@anydb-1:9002')
-      expect(node1ObjNt).toContain('- anydb-1:9001')
-      expect(compact1Nt).toContain('- anydb-1:9001')
-      expect(compact1Nt).not.toContain('- anydb-1:9000')
+
+      const ip1 = serviceIps['anydb-1']
+      const ip2 = serviceIps['anydb-2']
+      const ip3 = serviceIps['anydb-3']
+      const compact1Ip = serviceIps['compact-1']
+
+      expect(node1Nt).toContain('admin_uds: /var/lib/anydb/admin.sock')
+      expect(node1Nt).toContain(`peer_listen: ${ip1}:9000`)
+      expect(node1Nt).toContain(`- ${ip1}:9000`)
+      expect(node1Nt).toContain(`- ${ip2}:9000`)
+      expect(node1Nt).toContain(`- ${ip3}:9000`)
+      expect(node1Nt).toContain(`- ${ip1}:9001`)
+      expect(node1Nt).toContain(`- 1@${ip1}:9002`)
+      expect(node1Nt).toContain(`- 2@${ip2}:9002`)
+      expect(node1Nt).toContain(`- 3@${ip3}:9002`)
+      expect(node1Nt).not.toMatch(/anydb-\d+:/)
+
+      expect(node1S3Nt).toContain('enabled: true')
+      expect(node1S3Nt).toContain('plain_listen: 0.0.0.0:9010')
+
+      expect(node1ObjNt).toContain('enabled: true')
+      expect(node1ObjNt).toContain('nvme_li:')
+      expect(node1ObjNt).toContain('path: /var/lib/anydb/nvme-0')
+      expect(node1ObjNt).toContain(`- ${ip1}:9001`)
+      expect(node1ObjNt).not.toContain('pool_li:')
+      expect(node1ObjNt).not.toMatch(/anydb-\d+:/)
+
+      expect(compact1Nt).toContain(`peer_listen: ${compact1Ip}:9000`)
+      expect(compact1Nt).toContain(`- ${ip1}:9001`)
+      expect(compact1Nt).not.toContain(`- ${ip1}:9000`)
+      expect(compact1Nt).not.toMatch(/anydb-\d+:/)
+
       expect(existsSync(ctx.workspace.overridePath)).toBe(true)
       const override = readFileSync(ctx.workspace.overridePath, 'utf8')
       expect(override).toContain('anydb-1:')
+      expect(override).toContain(`ipv4_address: ${ip1}`)
       expect(override).toContain('anydb-3:')
+      expect(override).toContain(`ipv4_address: ${ip3}`)
+      expect(override).toContain(`ipv4_address: ${compact1Ip}`)
+      expect(override).toContain(`subnet: ${subnet}`)
+      expect(override).toContain('ANYDB_INIT_USER: "anydb"')
+      expect(override).toContain('ANYDB_INIT_PASSWORD: "${CHAOS_PG_PASSWORD:-chaos-test-pw}"')
+      expect(override).not.toContain('ANYDB_POSTGRESQL_PASSWORD:')
       expect(override).not.toContain('anydb-4:')
       inspectedConf = true
       return rig.clientFactory(ctx)
@@ -277,6 +324,13 @@ describe('docker/chaos/run.js', () => {
     expect(cmds.some((c) => c.includes('docker network disconnect anydb_chaos_3n_chaos-net'))).toBe(
       true
     )
+    expect(
+      cmds.some((c) =>
+        c.includes(
+          `docker network connect --ip ${capturedServiceIps['anydb-2']} anydb_chaos_3n_chaos-net`
+        )
+      )
+    ).toBe(true)
     expect(cmds.some((c) => c.includes('restart compact-1'))).toBe(true)
     expect(cmds[cmds.length - 1]).toContain('down -v --remove-orphans')
     expect(existsSync(rig.getTempDir())).toBe(false)
@@ -361,9 +415,7 @@ describe('docker/chaos/run.js', () => {
       'seed',
       'project'
     ])
-    expect(
-      parseArgs(['--scenario', 'if275', '--worker-cores', '2', '--shards=16'])
-    ).toEqual({
+    expect(parseArgs(['--scenario', 'if275', '--worker-cores', '2', '--shards=16'])).toEqual({
       nodes: 3,
       rounds: 100,
       haCompact: false,
@@ -375,9 +427,72 @@ describe('docker/chaos/run.js', () => {
       workerCores: 2,
       shards: 16
     })
-    expect(() => parseArgs(['--scenario', 'invalid'])).toThrow(/--scenario must be default or if275/)
+    expect(
+      parseArgs(['--s3-dsn', 's3://AK1:SK1@127.0.0.1:9000', '--s3-port=9010', '--s3-bucket', 'b1'])
+    ).toEqual({
+      nodes: 3,
+      rounds: 100,
+      haCompact: false,
+      keepOnFail: false,
+      help: false,
+      seed: null,
+      project: null,
+      s3Dsn: 's3://AK1:SK1@127.0.0.1:9000',
+      s3Port: 9010,
+      s3Bucket: 'b1'
+    })
+    expect(() => parseArgs(['--s3-port', '0'])).toThrow(/--s3-port must be 1..65535/)
+    expect(() => parseArgs(['--scenario', 'invalid'])).toThrow(
+      /--scenario must be default or if275/
+    )
     expect(() => parseArgs(['--worker-cores', '0'])).toThrow(/--worker-cores must be a positive/)
     expect(() => parseArgs(['--shards', '0'])).toThrow(/--shards must be a positive/)
+  })
+
+  test('derives deterministic private /24 subnets per project and isolates workspace configs', () => {
+    const netA = deriveChaosSubnet('anydb_chaos_alpha')
+    const netA2 = deriveChaosSubnet('anydb_chaos_alpha')
+    const netB = deriveChaosSubnet('anydb_chaos_beta')
+    expect(netA).toEqual(netA2)
+    expect(netA.subnet).not.toEqual(netB.subnet)
+    expect(isIPv4(netA.gateway)).toBe(true)
+    expect(netA.subnet).toMatch(/^10\.(24\d|25[0-4])\.\d{1,3}\.0\/24$/)
+
+    const ws = createChaosWorkspace({
+      nodes: 5,
+      haCompact: true,
+      project: 'anydb_chaos_ws_5n'
+    })
+    try {
+      expect(Object.keys(ws.serviceIps)).toEqual([
+        'anydb-1',
+        'anydb-2',
+        'anydb-3',
+        'anydb-4',
+        'anydb-5',
+        'compact-1',
+        'compact-2'
+      ])
+      expect(new Set(Object.values(ws.serviceIps)).size).toBe(7)
+      for (const ip of Object.values(ws.serviceIps)) {
+        expect(isIPv4(ip)).toBe(true)
+      }
+      for (let idx = 1; idx <= 5; idx += 1) {
+        const s3Nt = readFileSync(join(ws.confDir, `node${idx}`, 's3.nt'), 'utf8')
+        expect(s3Nt).toContain('enabled: true')
+        expect(s3Nt).toContain('plain_listen: 0.0.0.0:9010')
+        const objNt = readFileSync(join(ws.confDir, `node${idx}`, 'obj.nt'), 'utf8')
+        expect(objNt).not.toContain('pool_li')
+        expect(objNt).not.toMatch(/anydb-\d+:/)
+      }
+      const composeYaml = readFileSync(COMPOSE_PATH, 'utf8')
+      expect(composeYaml).toContain("'127.0.0.1::9010'")
+      const compact2Nt = readFileSync(join(ws.confDir, 'compact2', 'node.nt'), 'utf8')
+      expect(compact2Nt).toContain(`peer_listen: ${ws.serviceIps['compact-2']}:9000`)
+      expect(compact2Nt).not.toMatch(/anydb-\d+:/)
+    } finally {
+      if (existsSync(ws.tempDir)) rmSync(ws.tempDir, { recursive: true, force: true })
+    }
   })
 
   test('if275 scenario configures 2 worker cores, 16 shards, 3 witnesses, and retained-volume restart', async () => {
@@ -389,11 +504,13 @@ describe('docker/chaos/run.js', () => {
     })
     try {
       const node1Nt = readFileSync(join(ws.confDir, 'node1', 'node.nt'), 'utf8')
+      const node1ObjNt = readFileSync(join(ws.confDir, 'node1', 'obj.nt'), 'utf8')
       expect(node1Nt).toContain('worker_core_cnt: 2')
       expect(node1Nt).toContain('shard_count: 16')
-      expect(node1Nt).toContain('- 1@anydb-1:9002')
-      expect(node1Nt).toContain('- 2@anydb-2:9002')
-      expect(node1Nt).toContain('- 3@anydb-3:9002')
+      expect(node1Nt).toContain(`- 1@${ws.serviceIps['anydb-1']}:9002`)
+      expect(node1Nt).toContain(`- 2@${ws.serviceIps['anydb-2']}:9002`)
+      expect(node1Nt).toContain(`- 3@${ws.serviceIps['anydb-3']}:9002`)
+      expect(node1ObjNt).not.toContain('pool_li')
     } finally {
       if (existsSync(ws.tempDir)) rmSync(ws.tempDir, { recursive: true, force: true })
     }
@@ -432,5 +549,834 @@ describe('docker/chaos/run.js', () => {
     const cmds = rig.calls.map((c) => c.cmd.join(' '))
     expect(cmds[cmds.length - 1]).toContain('down -v --remove-orphans')
     expect(existsSync(rig.getTempDir())).toBe(false)
+  })
+
+  test('container probe client queries real /livez, /healthz, PG fencing, S3 SigV4, witness status, and boot info', async () => {
+    const execCalls = []
+    const fetchCalls = []
+    const sqlLog = []
+    const s3Objects = new Map()
+    const s3Buckets = new Set()
+    let liveAttempts = 0
+    let healthAttempts = 0
+    let compactCheckAttempts = 0
+    let inspectBootCount = 0
+    let witnessCallCount = 0
+
+    const mockExec = async (cmd) => {
+      execCalls.push(cmd.join(' '))
+      if (cmd[0] === 'docker' && cmd[1] === 'compose' && cmd.includes('port')) {
+        const svc = cmd[cmd.length - 2]
+        const port = cmd[cmd.length - 1]
+        if (svc.startsWith('compact-')) {
+          throw new Error(`unexpected port lookup for compactor ${svc}:${port}`)
+        }
+        const offset = Number(svc.split('-')[1] ?? 1)
+        const portNum = Number(port)
+        const mapped =
+          portNum === 9187 ? 39180 + offset : portNum === 9010 ? 39010 + offset : 35430 + offset
+        return { code: 0, stdout: `127.0.0.1:${mapped}`, stderr: '' }
+      }
+      if (cmd[0] === 'docker' && cmd[1] === 'compose' && cmd.includes('ps')) {
+        if (cmd.includes('--status')) {
+          return { code: 0, stdout: 'cid-compact-1', stderr: '' }
+        }
+        const svc = cmd[cmd.length - 1]
+        return { code: 0, stdout: `cid-${svc}`, stderr: '' }
+      }
+      if (
+        cmd[0] === 'docker' &&
+        cmd[1] === 'compose' &&
+        cmd.includes('exec') &&
+        cmd.includes('--check')
+      ) {
+        compactCheckAttempts += 1
+        return compactCheckAttempts === 1
+          ? { code: 1, stdout: '', stderr: 'warming' }
+          : { code: 0, stdout: 'ok', stderr: '' }
+      }
+      if (cmd[0] === 'docker' && cmd[1] === 'inspect') {
+        inspectBootCount += 1
+        // 1st and 2nd calls share the same StartedAt (no restart); 3rd call advances.
+        const iso = inspectBootCount <= 2 ? '2026-12-31T20:00:00.000Z' : '2026-12-31T20:00:05.000Z'
+        return { code: 0, stdout: iso, stderr: '' }
+      }
+      throw new Error(`unexpected command in container probe test: ${cmd.join(' ')}`)
+    }
+
+    const mockFetch = async (url, init = {}) => {
+      fetchCalls.push({ url, method: init.method ?? 'GET', headers: init.headers ?? {} })
+      if (url.endsWith('/livez')) {
+        liveAttempts += 1
+        return liveAttempts === 1
+          ? new Response('starting\n', { status: 503 })
+          : new Response('ok\n', { status: 200 })
+      }
+      if (url.endsWith('/healthz')) {
+        healthAttempts += 1
+        return healthAttempts === 1
+          ? new Response('draining\n', { status: 503 })
+          : new Response('ok\n', { status: 200 })
+      }
+      if (url.endsWith('/api/v1/witness/status')) {
+        const auth = init.headers?.authorization ?? ''
+        if (auth !== 'Bearer adb1.1.7.secret') {
+          return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), { status: 401 })
+        }
+        witnessCallCount += 1
+        return new Response(
+          JSON.stringify({
+            self_id: 1,
+            local_addr: '10.240.1.11:9002',
+            member_li: witnessCallCount === 1 ? [1, 2, 3] : [1, 2],
+            comm_peer_li: [1, 2, 3],
+            term: witnessCallCount === 1 ? 2 : 3,
+            member_epoch: witnessCallCount === 1 ? 1 : 2,
+            fenced: false,
+            committed_slot: witnessCallCount === 1 ? 14 : 18
+          }),
+          { status: 200 }
+        )
+      }
+      const parsed = new URL(url)
+      if (parsed.port.startsWith('3901')) {
+        expect(init.headers?.authorization ?? '').toMatch(/^AWS4-HMAC-SHA256 /)
+        const segs = parsed.pathname.split('/').filter(Boolean)
+        if (segs.length === 1 && init.method === 'PUT') {
+          s3Buckets.add(segs[0])
+          return new Response('', { status: 200 })
+        }
+        if (segs.length === 2 && init.method === 'PUT') {
+          expect(s3Buckets.has(segs[0])).toBe(true)
+          const raw =
+            init.body instanceof Uint8Array
+              ? new Uint8Array(init.body)
+              : new Uint8Array(Buffer.from(init.body ?? ''))
+          s3Objects.set(`${segs[0]}/${segs[1]}`, raw)
+          return new Response('', { status: 200 })
+        }
+        if (segs.length === 2 && init.method === 'GET') {
+          const hit = s3Objects.get(`${segs[0]}/${segs[1]}`)
+          if (!hit) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 })
+          return new Response(hit, { status: 200 })
+        }
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const kvRows = new Map()
+    const fenceRow = { gen: 1, watermark: 0 }
+    const mockPgQuery = async ({ host, port, user, database, password, sql }) => {
+      sqlLog.push({ host, port, user, database, password, sql })
+      expect(sql).not.toContain('chaos_obj_')
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+        return { columns: [], rows: [], tag: sql }
+      }
+      if (sql.startsWith('CREATE TABLE IF NOT EXISTS')) {
+        return { columns: [], rows: [], tag: 'CREATE TABLE' }
+      }
+      if (sql.includes('INSERT INTO chaos_fence_') && sql.includes('DO NOTHING')) {
+        return { columns: [], rows: [], tag: 'INSERT 0 0' }
+      }
+      if (sql.includes('INSERT INTO chaos_fence_') && sql.includes('DO UPDATE SET gen')) {
+        const m = /VALUES \('active', (\d+), 0\)/.exec(sql)
+        const nextGen = Number(m[1])
+        if (fenceRow.gen < nextGen) fenceRow.gen = nextGen
+        return { columns: [], rows: [], tag: 'INSERT 0 1' }
+      }
+      if (sql.includes('SELECT gen FROM chaos_fence_')) {
+        return { columns: ['gen'], rows: [[String(fenceRow.gen)]], tag: 'SELECT 1' }
+      }
+      if (sql.includes('SELECT gen, watermark FROM chaos_fence_')) {
+        return {
+          columns: ['gen', 'watermark'],
+          rows: [[String(fenceRow.gen), String(fenceRow.watermark)]],
+          tag: 'SELECT 1'
+        }
+      }
+      if (sql.includes('UPDATE chaos_fence_') && sql.includes('SET watermark =')) {
+        const m = /SET watermark = (\d+)/.exec(sql)
+        fenceRow.watermark = Number(m[1])
+        return { columns: ['watermark'], rows: [[String(fenceRow.watermark)]], tag: 'UPDATE 1' }
+      }
+      if (sql.startsWith('SELECT anydb.token_new(')) {
+        // Verify EngineId::SYS (bit 6 = 64) and CAP_CLUSTER_ADMIN (bit 62) are requested.
+        const m = /token_new\('chaos',\s*(\d+)::bigint,\s*(\d+)::bigint\)/.exec(sql)
+        expect(m).not.toBeNull()
+        const engineMask = BigInt(m[1])
+        const capMask = BigInt(m[2])
+        expect((engineMask & (1n << 6n)) !== 0n).toBe(true)
+        expect((capMask & (1n << 62n)) !== 0n).toBe(true)
+        return {
+          columns: ['token_new'],
+          rows: [
+            [
+              JSON.stringify({
+                ok: true,
+                credential_id: 1,
+                tenant_id: 1,
+                principal_id: 1,
+                label: 'chaos',
+                engine_mask: 65,
+                cap_mask: '4611686018427387904',
+                token: 'adb1.1.7.secret'
+              })
+            ]
+          ],
+          tag: 'SELECT 1'
+        }
+      }
+      if (sql.includes('INSERT INTO chaos_ledger_')) {
+        const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(sql)
+        const [, k, v, gen] = m
+        if (sql.includes('DO NOTHING RETURNING k')) {
+          if (kvRows.has(k)) return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
+          kvRows.set(k, { v, gen: Number(gen) })
+          return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
+        }
+        kvRows.set(k, { v, gen: Number(gen) })
+        return { columns: [], rows: [], tag: 'INSERT 0 1' }
+      }
+      if (sql.includes('UPDATE chaos_ledger_')) {
+        const m = /SET v = '([^']*)', gen = (\d+) WHERE k = '([^']*)' AND v = '([^']*)'/.exec(sql)
+        const [, v, gen, k, expected] = m
+        const cur = kvRows.get(k)
+        if (!cur || cur.v !== expected) return { columns: ['k'], rows: [], tag: 'UPDATE 0' }
+        kvRows.set(k, { v, gen: Number(gen) })
+        return { columns: ['k'], rows: [[k]], tag: 'UPDATE 1' }
+      }
+      if (sql.includes('DELETE FROM chaos_ledger_')) {
+        const m = /WHERE k = '([^']*)'/.exec(sql)
+        kvRows.delete(m[1])
+        return { columns: [], rows: [], tag: 'DELETE 1' }
+      }
+      if (sql.includes('SELECT v FROM chaos_ledger_')) {
+        const m = /WHERE k = '([^']*)'/.exec(sql)
+        const cur = kvRows.get(m[1])
+        return { columns: ['v'], rows: cur ? [[cur.v]] : [], tag: 'SELECT' }
+      }
+      if (sql.includes('SELECT k, v FROM chaos_ledger_')) {
+        const m = /WHERE k LIKE '([^']*)%'/.exec(sql)
+        const rows = [...kvRows.entries()]
+          .filter(([k]) => k.startsWith(m[1]))
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, entry]) => [k, entry.v])
+        return { columns: ['k', 'v'], rows, tag: 'SELECT' }
+      }
+      throw new Error(`unhandled SQL in mock: ${sql}`)
+    }
+
+    // Without S3 endpoint/DSN/port, putObject & readObject must fail closed.
+    const noS3Client = createContainerProbeClient({
+      exec: mockExec,
+      composeBase: ['docker', 'compose', '-p', 'p_probe'],
+      env: { CHAOS_PG_PASSWORD: 'pw-probe' },
+      compactorNames: ['compact-1'],
+      keyspacePrefix: 'iso-probe',
+      pgPassword: 'pw-probe',
+      fetchImpl: mockFetch,
+      sleepImpl: async () => {},
+      pgQueryImpl: mockPgQuery
+    })
+    await expect(
+      noS3Client.putObject({ node: 'anydb-1', id: 'obj-0', payload: Buffer.from('x') })
+    ).rejects.toThrow(/missing S3 endpoint\/DSN/)
+    await expect(noS3Client.readObject({ node: 'anydb-1', id: 'obj-0' })).rejects.toThrow(
+      /missing S3 endpoint\/DSN/
+    )
+
+    const client = createContainerProbeClient({
+      exec: mockExec,
+      composeBase: ['docker', 'compose', '-p', 'p_probe'],
+      env: { CHAOS_PG_PASSWORD: 'pw-probe' },
+      compactorNames: ['compact-1'],
+      keyspacePrefix: 'iso-probe',
+      pgPassword: 'pw-probe',
+      s3Port: 9010,
+      fetchImpl: mockFetch,
+      sleepImpl: async () => {},
+      pgQueryImpl: mockPgQuery,
+      readyTimeoutMs: 5_000,
+      pollIntervalMs: 50
+    })
+
+    await client.waitReady(['anydb-1', 'compact-1'])
+    expect(liveAttempts).toBe(3)
+    expect(healthAttempts).toBe(2)
+    expect(compactCheckAttempts).toBe(2)
+    expect(execCalls.some((c) => c.includes('port compact-1'))).toBe(false)
+    expect(execCalls.some((c) => c.includes('ps --status running -q compact-1'))).toBe(true)
+    expect(
+      execCalls.some((c) =>
+        c.includes('exec -T compact-1 /usr/local/bin/anydb-compactd --conf-dir /etc/anydb --check')
+      )
+    ).toBe(true)
+
+    const k1 = new Uint8Array([0x70, 0x00, 0x01])
+    const putAck = await client.write({
+      node: 'anydb-1',
+      op: 'put',
+      key: k1,
+      value: Buffer.from('v1'),
+      generation: 1,
+      seq: 1
+    })
+    expect(putAck.ok).toBe(true)
+    expect((await client.pointRead({ node: 'anydb-2', key: k1 })).value).toEqual(
+      new Uint8Array(Buffer.from('v1'))
+    )
+    const casMiss = await client.write({
+      node: 'anydb-2',
+      op: 'cas',
+      key: k1,
+      value: Buffer.from('v2'),
+      expected: Buffer.from('wrong'),
+      hasExpected: true,
+      generation: 1,
+      seq: 2
+    })
+    expect(casMiss.ok).toBe(false)
+    expect(casMiss.reason).toBe('cas_mismatch')
+
+    const scan = await client.prefixScan({ node: 'anydb-1', prefix: new Uint8Array([0x70]) })
+    expect(scan).toHaveLength(1)
+    expect(scan[0].key).toEqual(k1)
+
+    await client.advanceGeneration(2, { node: 'anydb-1' })
+    expect(fenceRow.gen).toBe(2)
+    const fenced = await client.write({
+      node: 'anydb-1',
+      op: 'put',
+      key: k1,
+      value: Buffer.from('stale'),
+      generation: 1,
+      seq: 3
+    })
+    expect(fenced).toEqual({
+      ok: false,
+      fenced: true,
+      reason: 'stale_generation',
+      serverGeneration: 2
+    })
+
+    const putObj = await client.putObject({
+      node: 'anydb-1',
+      id: 'obj-1',
+      payload: Buffer.from('hello-obj')
+    })
+    const gotObj = await client.readObject({ node: 'anydb-2', id: 'obj-1' })
+    expect(gotObj.sha256).toBe(putObj.sha256)
+    expect(gotObj.size).toBe(9)
+
+    const samples1 = await client.sampleConsensus({ nodes: ['anydb-1'], step: 1, generation: 2 })
+    expect(samples1).toEqual([
+      {
+        nodeId: 'anydb-1',
+        selfId: 1,
+        localAddr: '10.240.1.11:9002',
+        step: 1,
+        term: 2,
+        memberEpoch: 1,
+        commitWatermark: 14,
+        quorumCommitted: true,
+        fenced: false,
+        members: ['1', '2', '3'],
+        commPeers: ['1', '2', '3']
+      }
+    ])
+    // Membership change on server advances term and memberEpoch from WitnessStatus directly.
+    const samples2 = await client.sampleConsensus({ nodes: ['anydb-1'], step: 2, generation: 2 })
+    expect(samples2[0].term).toBe(3)
+    expect(samples2[0].memberEpoch).toBe(2)
+    expect(samples2[0].members).toEqual(['1', '2'])
+    expect(samples2[0].commitWatermark).toBe(18)
+
+    expect(
+      fetchCalls.some(
+        (c) =>
+          c.url.endsWith('/api/v1/witness/status') &&
+          c.headers.authorization === 'Bearer adb1.1.7.secret'
+      )
+    ).toBe(true)
+
+    const boot1 = await client.nodeBootInfo({ node: 'anydb-1' })
+    const bootSame = await client.nodeBootInfo({ node: 'anydb-1' })
+    const boot3 = await client.nodeBootInfo({ node: 'anydb-1' })
+    expect(boot1.catchupMs).toBeUndefined()
+    expect(bootSame.bootId).toBe(boot1.bootId)
+    expect(boot3.bootId).toBeGreaterThan(boot1.bootId)
+    expect(sqlLog.every((q) => q.user === 'anydb@root' && q.database === 'postgres')).toBe(true)
+  })
+
+  test('pgQuery via compat wire pgConnect executes SCRAM-SHA-256 auth and Simple Query against loopback PG v3 server', async () => {
+    const password = 'scram-test-password'
+    const salt = Buffer.from('anydb-salt')
+    const iterations = 4096
+    const salted = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
+    const clientKey = createHmac('sha256', salted).update('Client Key').digest()
+    const storedKey = createHash('sha256').update(clientKey).digest()
+    const serverKey = createHmac('sha256', salted).update('Server Key').digest()
+    const serverNonceSuffix = 'SrvNonceXYZ'
+
+    const encodeBe = (typeChar, payload) => {
+      const out = Buffer.allocUnsafe(5 + payload.length)
+      out[0] = typeChar.charCodeAt(0)
+      out.writeInt32BE(4 + payload.length, 1)
+      payload.copy(out, 5)
+      return out
+    }
+    const encodeAuthInt = (kind) => {
+      const buf = Buffer.allocUnsafe(4)
+      buf.writeInt32BE(kind, 0)
+      return encodeBe('R', buf)
+    }
+
+    let terminated = false
+    let resolveTerminated
+    const terminatedPromise = new Promise((resolve) => {
+      resolveTerminated = resolve
+    })
+    const server = createServer((sock) => {
+      let buf = Buffer.alloc(0)
+      let gotStartup = false
+      let clientFirstBare = ''
+      let serverFirst = ''
+
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        while (buf.length > 0) {
+          if (!gotStartup) {
+            if (buf.length < 4) return
+            const len = buf.readInt32BE(0)
+            if (buf.length < len) return
+            buf = buf.subarray(len)
+            gotStartup = true
+            const sasl = Buffer.concat([
+              Buffer.from([0, 0, 0, 10]),
+              Buffer.from('SCRAM-SHA-256\0\0', 'utf8')
+            ])
+            sock.write(encodeBe('R', sasl))
+            continue
+          }
+          if (buf.length < 5) return
+          const typeChar = String.fromCharCode(buf[0])
+          const len = buf.readInt32BE(1)
+          if (buf.length < 1 + len) return
+          const payload = buf.subarray(5, 1 + len)
+          buf = buf.subarray(1 + len)
+
+          if (typeChar === 'p') {
+            if (!serverFirst) {
+              const nul = payload.indexOf(0)
+              const msgLen = payload.readInt32BE(nul + 1)
+              const clientFirst = payload.subarray(nul + 5, nul + 5 + msgLen).toString('utf8')
+              clientFirstBare = clientFirst.slice(3)
+              const cNonce = clientFirstBare.split('r=')[1]
+              serverFirst = `r=${cNonce}${serverNonceSuffix},s=${salt.toString('base64')},i=${iterations}`
+              sock.write(
+                encodeBe(
+                  'R',
+                  Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from(serverFirst, 'utf8')])
+                )
+              )
+            } else {
+              const clientFinal = payload.toString('utf8')
+              const [cPart, rPart, pPart] = clientFinal.split(',')
+              const authMsg = `${clientFirstBare},${serverFirst},${cPart},${rPart}`
+              const clientSig = createHmac('sha256', storedKey).update(authMsg).digest()
+              const proof = Buffer.from(pPart.slice(2), 'base64')
+              const recoveredClientKey = Buffer.allocUnsafe(proof.length)
+              for (let i = 0; i < proof.length; i += 1) {
+                recoveredClientKey[i] = proof[i] ^ clientSig[i]
+              }
+              const checkStored = createHash('sha256').update(recoveredClientKey).digest()
+              expect(checkStored.equals(storedKey)).toBe(true)
+              const serverSig = createHmac('sha256', serverKey).update(authMsg).digest('base64')
+              sock.write(
+                encodeBe(
+                  'R',
+                  Buffer.concat([Buffer.from([0, 0, 0, 12]), Buffer.from(`v=${serverSig}`, 'utf8')])
+                )
+              )
+              sock.write(encodeAuthInt(0))
+              sock.write(encodeBe('Z', Buffer.from('I', 'utf8')))
+            }
+          } else if (typeChar === 'Q') {
+            const sql = payload.subarray(0, payload.length - 1).toString('utf8')
+            expect(sql).toBe('SELECT 42 AS answer')
+            const colName = Buffer.from('answer\0', 'utf8')
+            const colMeta = Buffer.alloc(18)
+            const rowDesc = Buffer.concat([Buffer.from([0, 1]), colName, colMeta])
+            sock.write(encodeBe('T', rowDesc))
+            const val = Buffer.from('42', 'utf8')
+            const dataRow = Buffer.allocUnsafe(2 + 4 + val.length)
+            dataRow.writeInt16BE(1, 0)
+            dataRow.writeInt32BE(val.length, 2)
+            val.copy(dataRow, 6)
+            sock.write(encodeBe('D', dataRow))
+            sock.write(encodeBe('C', Buffer.from('SELECT 1\0', 'utf8')))
+            sock.write(encodeBe('Z', Buffer.from('I', 'utf8')))
+          } else if (typeChar === 'X') {
+            terminated = true
+            resolveTerminated()
+            sock.end()
+          }
+        }
+      })
+    })
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const addr = server.address()
+      const res = await pgQuery({
+        host: '127.0.0.1',
+        port: addr.port,
+        user: 'anydb',
+        database: 'anydb',
+        password,
+        sql: 'SELECT 42 AS answer'
+      })
+      expect(res).toEqual({
+        columns: ['answer'],
+        rows: [['42']],
+        tag: 'SELECT 1'
+      })
+      await terminatedPromise
+      expect(terminated).toBe(true)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('container probe client executes real TCP PG fencing + Bun.serve HTTP admin/S3 roundtrips', async () => {
+    const kvRows = new Map()
+    const s3Buckets = new Set()
+    const s3Objects = new Map()
+    let serverGen = 1
+    let serverWatermark = 0
+
+    const encodeBe = (typeChar, payload) => {
+      const out = Buffer.allocUnsafe(5 + payload.length)
+      out[0] = typeChar.charCodeAt(0)
+      out.writeInt32BE(4 + payload.length, 1)
+      payload.copy(out, 5)
+      return out
+    }
+    const encodeRows = (cols, rows, tag) => {
+      const parts = [Buffer.alloc(2)]
+      parts[0].writeInt16BE(cols.length, 0)
+      for (const name of cols) {
+        parts.push(Buffer.from(`${name}\0`, 'utf8'), Buffer.alloc(18))
+      }
+      const chunks = [encodeBe('T', Buffer.concat(parts))]
+      for (const row of rows) {
+        const rowParts = [Buffer.alloc(2)]
+        rowParts[0].writeInt16BE(row.length, 0)
+        for (const val of row) {
+          const buf = Buffer.from(String(val), 'utf8')
+          const lenBuf = Buffer.allocUnsafe(4)
+          lenBuf.writeInt32BE(buf.length, 0)
+          rowParts.push(lenBuf, buf)
+        }
+        chunks.push(encodeBe('D', Buffer.concat(rowParts)))
+      }
+      chunks.push(encodeBe('C', Buffer.from(`${tag}\0`, 'utf8')))
+      chunks.push(encodeBe('Z', Buffer.from('I', 'utf8')))
+      return Buffer.concat(chunks)
+    }
+
+    const pgServer = createServer((sock) => {
+      let buf = Buffer.alloc(0)
+      let gotStartup = false
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        while (buf.length > 0) {
+          if (!gotStartup) {
+            if (buf.length < 4) return
+            const len = buf.readInt32BE(0)
+            if (buf.length < len) return
+            buf = buf.subarray(len)
+            gotStartup = true
+            sock.write(encodeBe('R', Buffer.from([0, 0, 0, 0])))
+            sock.write(encodeBe('Z', Buffer.from('I', 'utf8')))
+            continue
+          }
+          if (buf.length < 5) return
+          const typeChar = String.fromCharCode(buf[0])
+          const len = buf.readInt32BE(1)
+          if (buf.length < 1 + len) return
+          const payload = buf.subarray(5, 1 + len)
+          buf = buf.subarray(1 + len)
+
+          if (typeChar === 'Q') {
+            const sql = payload.subarray(0, payload.length - 1).toString('utf8')
+            if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from(`${sql}\0`, 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            } else if (sql.startsWith('CREATE TABLE IF NOT EXISTS')) {
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from('CREATE TABLE\0', 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            } else if (sql.includes('INSERT INTO chaos_fence_') && sql.includes('DO NOTHING')) {
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from('INSERT 0 0\0', 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            } else if (
+              sql.includes('INSERT INTO chaos_fence_') &&
+              sql.includes('DO UPDATE SET gen')
+            ) {
+              const m = /VALUES \('active', (\d+), 0\)/.exec(sql)
+              serverGen = Math.max(serverGen, Number(m[1]))
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from('INSERT 0 1\0', 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            } else if (sql.includes('SELECT gen FROM chaos_fence_')) {
+              sock.write(encodeRows(['gen'], [[String(serverGen)]], 'SELECT 1'))
+            } else if (sql.includes('SELECT gen, watermark FROM chaos_fence_')) {
+              sock.write(
+                encodeRows(
+                  ['gen', 'watermark'],
+                  [[String(serverGen), String(serverWatermark)]],
+                  'SELECT 1'
+                )
+              )
+            } else if (sql.includes('UPDATE chaos_fence_')) {
+              const m = /SET watermark = (\d+)/.exec(sql)
+              serverWatermark = Number(m[1])
+              sock.write(encodeRows(['watermark'], [[String(serverWatermark)]], 'UPDATE 1'))
+            } else if (sql.includes('INSERT INTO chaos_ledger_')) {
+              const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(sql)
+              kvRows.set(m[1], m[2])
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from('INSERT 0 1\0', 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            } else if (sql.includes('SELECT v FROM chaos_ledger_')) {
+              const m = /WHERE k = '([^']*)'/.exec(sql)
+              const hit = kvRows.get(m[1])
+              sock.write(encodeRows(['v'], hit ? [[hit]] : [], hit ? 'SELECT 1' : 'SELECT 0'))
+            } else {
+              sock.write(
+                Buffer.concat([
+                  encodeBe('C', Buffer.from('SELECT 0\0', 'utf8')),
+                  encodeBe('Z', Buffer.from('I', 'utf8'))
+                ])
+              )
+            }
+          } else if (typeChar === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+    await new Promise((resolve) => pgServer.listen(0, '127.0.0.1', resolve))
+    const pgAddr = pgServer.address()
+
+    const httpServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === '/livez' || url.pathname === '/healthz') {
+          return new Response('ok\n', { status: 200 })
+        }
+        if (url.pathname === '/api/v1/witness/status') {
+          if (req.headers.get('authorization') !== 'Bearer adb1.real.test') {
+            return new Response('{"ok":false}', { status: 401 })
+          }
+          return Response.json({
+            self_id: 1,
+            local_addr: '127.0.0.1:9002',
+            member_li: [1, 2, 3],
+            comm_peer_li: [1, 2, 3],
+            term: 5,
+            member_epoch: 7,
+            fenced: false,
+            committed_slot: 42
+          })
+        }
+        const segs = url.pathname.split('/').filter(Boolean)
+        if (segs.length === 1 && req.method === 'PUT') {
+          s3Buckets.add(segs[0])
+          return new Response('', { status: 200 })
+        }
+        if (segs.length === 2 && req.method === 'PUT') {
+          if (!s3Buckets.has(segs[0])) return new Response('no bucket', { status: 404 })
+          s3Objects.set(`${segs[0]}/${segs[1]}`, new Uint8Array(await req.arrayBuffer()))
+          return new Response('', { status: 200 })
+        }
+        if (segs.length === 2 && req.method === 'GET') {
+          const hit = s3Objects.get(`${segs[0]}/${segs[1]}`)
+          if (!hit) return new Response('missing', { status: 404 })
+          return new Response(hit, { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }
+    })
+
+    try {
+      const client = createContainerProbeClient({
+        exec: async (cmd) => {
+          if (cmd.includes('port')) {
+            const port = cmd[cmd.length - 1]
+            return {
+              code: 0,
+              stdout: `127.0.0.1:${port === '5432' ? pgAddr.port : httpServer.port}`,
+              stderr: ''
+            }
+          }
+          if (cmd.includes('ps')) {
+            return { code: 0, stdout: 'cid-real-1', stderr: '' }
+          }
+          if (cmd.includes('inspect')) {
+            return { code: 0, stdout: '2026-12-31T21:00:00.000Z', stderr: '' }
+          }
+          throw new Error(`unexpected exec: ${cmd.join(' ')}`)
+        },
+        composeBase: ['docker', 'compose', '-p', 'real_probe'],
+        env: {},
+        adminToken: 'adb1.real.test',
+        s3Dsn: `s3://AK000000000000000100000005AABBCCDD:secret@127.0.0.1:${httpServer.port}`,
+        keyspacePrefix: 'realwire'
+      })
+
+      await client.waitReady(['anydb-1'])
+      const ack = await client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k-wire'),
+        value: Buffer.from('v-wire'),
+        generation: 1,
+        seq: 1
+      })
+      expect(ack).toEqual({ ok: true, generation: 1, commitWatermark: 1, ackPosition: 1 })
+      expect(
+        (await client.pointRead({ node: 'anydb-1', key: Buffer.from('k-wire') })).value
+      ).toEqual(new Uint8Array(Buffer.from('v-wire')))
+
+      await client.advanceGeneration(3, { node: 'anydb-1' })
+      const fenced = await client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k-wire'),
+        value: Buffer.from('stale'),
+        generation: 2,
+        seq: 2
+      })
+      expect(fenced).toEqual({
+        ok: false,
+        fenced: true,
+        reason: 'stale_generation',
+        serverGeneration: 3
+      })
+
+      const putObj = await client.putObject({
+        node: 'anydb-1',
+        id: 'obj-wire',
+        payload: Buffer.from('real-s3-payload')
+      })
+      const readObj = await client.readObject({ node: 'anydb-1', id: 'obj-wire' })
+      expect(readObj.sha256).toBe(putObj.sha256)
+      expect(readObj.size).toBe(15)
+
+      const samples = await client.sampleConsensus({ nodes: ['anydb-1'], step: 1, generation: 3 })
+      expect(samples[0].term).toBe(5)
+      expect(samples[0].memberEpoch).toBe(7)
+      expect(samples[0].commitWatermark).toBe(42)
+
+      const boot = await client.nodeBootInfo({ node: 'anydb-1' })
+      expect(boot.bootId).toBe(Date.parse('2026-12-31T21:00:00.000Z'))
+    } finally {
+      httpServer.stop(true)
+      await new Promise((resolve) => pgServer.close(resolve))
+    }
+  })
+
+  test('container probe client fails closed when WitnessStatus omits or invalidates term or member_epoch', async () => {
+    const cases = [
+      {
+        label: 'missing term',
+        status: {
+          self_id: 1,
+          local_addr: '127.0.0.1:9002',
+          member_li: [1, 2, 3],
+          comm_peer_li: [1, 2, 3],
+          member_epoch: 1,
+          fenced: false,
+          committed_slot: 10
+        },
+        err: /invalid term/
+      },
+      {
+        label: 'non-integer term',
+        status: {
+          self_id: 1,
+          local_addr: '127.0.0.1:9002',
+          member_li: [1, 2, 3],
+          comm_peer_li: [1, 2, 3],
+          term: 1.5,
+          member_epoch: 1,
+          fenced: false,
+          committed_slot: 10
+        },
+        err: /invalid term/
+      },
+      {
+        label: 'missing member_epoch even with camelCase alias',
+        status: {
+          self_id: 1,
+          local_addr: '127.0.0.1:9002',
+          member_li: [1, 2, 3],
+          comm_peer_li: [1, 2, 3],
+          term: 2,
+          memberEpoch: 9,
+          fenced: false,
+          committed_slot: 10
+        },
+        err: /invalid member_epoch/
+      },
+      {
+        label: 'negative member_epoch',
+        status: {
+          self_id: 1,
+          local_addr: '127.0.0.1:9002',
+          member_li: [1, 2, 3],
+          comm_peer_li: [1, 2, 3],
+          term: 2,
+          member_epoch: -1,
+          fenced: false,
+          committed_slot: 10
+        },
+        err: /invalid member_epoch/
+      }
+    ]
+
+    for (const tc of cases) {
+      const client = createContainerProbeClient({
+        exec: async () => ({ code: 0, stdout: '127.0.0.1:39181', stderr: '' }),
+        composeBase: ['docker', 'compose', '-p', 'neg_probe'],
+        env: {},
+        adminToken: 'adb1.neg.test',
+        fetchImpl: async () => new Response(JSON.stringify(tc.status), { status: 200 })
+      })
+      await expect(
+        client.sampleConsensus({ nodes: ['anydb-1'], step: 1, generation: 2 })
+      ).rejects.toThrow(tc.err)
+    }
   })
 })

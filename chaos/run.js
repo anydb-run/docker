@@ -8,16 +8,16 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   WriteLedger,
+  hexToBytes,
   keyToHex,
   namespaceCreate,
   scopedKey,
   sha256Hex
 } from '../../compat/cluster/ledger.js'
-import {
-  createClusterTopology,
-  renderNt
-} from '../../compat/cluster/topology.js'
+import { createClusterTopology, renderNt } from '../../compat/cluster/topology.js'
 import { assertClusterRun } from '../../compat/cluster/verifier.js'
+import { pgConnect } from '../../compat/pg/sqllogictest/wire.js'
+import { encodeRootS3AccessKey, signSigV4Headers } from '../../compat/s3/config.js'
 
 const CHAOS_DIR = dirname(fileURLToPath(import.meta.url))
 export const COMPOSE_PATH = resolve(CHAOS_DIR, 'compose.yaml')
@@ -42,6 +42,9 @@ export const usageText = () =>
     '  --keep-on-fail            Preserve compose stack and temp conf-dir on failure',
     '  --seed <n>                Deterministic PRNG seed',
     '  --project <name>          Explicit compose project name',
+    '  --s3-dsn <uri>            Real S3 endpoint/DSN for object probes',
+    '  --s3-port <port>          Container S3 port mapped via compose',
+    '  --s3-bucket <name>        S3 bucket name for object probes',
     '  -h, --help                Show this help message'
   ].join('\n')
 
@@ -130,6 +133,28 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
         throw new Error(`invalid --project name: ${JSON.stringify(raw)}`)
       }
       opts.project = raw
+    } else if (arg === '--s3-dsn' || arg.startsWith('--s3-dsn=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--s3-dsn')
+      idx = nextIdx
+      if (!raw.trim()) {
+        throw new Error('--s3-dsn must not be empty')
+      }
+      opts.s3Dsn = raw.trim()
+    } else if (arg === '--s3-port' || arg.startsWith('--s3-port=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--s3-port')
+      idx = nextIdx
+      const parsed = Number(raw)
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new Error(`--s3-port must be 1..65535, got ${JSON.stringify(raw)}`)
+      }
+      opts.s3Port = parsed
+    } else if (arg === '--s3-bucket' || arg.startsWith('--s3-bucket=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--s3-bucket')
+      idx = nextIdx
+      if (!raw.trim()) {
+        throw new Error('--s3-bucket must not be empty')
+      }
+      opts.s3Bucket = raw.trim()
     } else {
       throw new Error(`unknown argument: ${JSON.stringify(arg)}`)
     }
@@ -166,14 +191,35 @@ const assertSafeHostDir = (dirPath) => {
   return abs
 }
 
+// Derives a deterministic private /24 subnet from the compose project name so
+// concurrent or retained chaos stacks never collide on bridge IPAM pools.
+export const deriveChaosSubnet = (project) => {
+  let hash = 0x811c9dc5
+  for (let idx = 0; idx < project.length; idx += 1) {
+    hash ^= project.charCodeAt(idx)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  const oct2 = 240 + (hash % 15)
+  const oct3 = 1 + ((hash >>> 8) % 254)
+  const prefix = `10.${oct2}.${oct3}`
+  return {
+    prefix,
+    subnet: `${prefix}.0/24`,
+    gateway: `${prefix}.1`,
+    ipRange: `${prefix}.128/25`
+  }
+}
+
 const buildContainerNodeConfig = (nodeId, cluster) => {
+  const nodeIp = cluster.nodeIps[nodeId - 1]
   const nodeNt = {
     node_id: nodeId,
     worker_core_cnt: cluster.workerCoreCnt,
     data_dir: '/var/lib/anydb',
     keyspace_prefix: cluster.keyspacePrefix,
     admin_listen: '0.0.0.0:9187',
-    peer_listen: `anydb-${nodeId}:9000`,
+    admin_uds: '/var/lib/anydb/admin.sock',
+    peer_listen: `${nodeIp}:9000`,
     shutdown_grace_ms: cluster.shutdownGraceMs,
     kv_enabled: true,
     consensus_enabled: true,
@@ -193,18 +239,13 @@ const buildContainerNodeConfig = (nodeId, cluster) => {
     enabled: true,
     plain_listen: '0.0.0.0:5432'
   }
+  const s3Nt = {
+    enabled: true,
+    plain_listen: '0.0.0.0:9010'
+  }
   const objNt = {
     enabled: true,
     nvme_li: [{ path: '/var/lib/anydb/nvme-0' }],
-    pool_li: [
-      {
-        name: 'default',
-        ec: cluster.ecSpec,
-        stripe_byte: 65_536,
-        weight: 100,
-        tier: 'standard'
-      }
-    ],
     obj_peer_li: cluster.objPeerLi
   }
   const compactNt = {
@@ -220,19 +261,20 @@ const buildContainerNodeConfig = (nodeId, cluster) => {
   return {
     'node.nt': `${renderNt(nodeNt)}\n`,
     'pg.nt': `${renderNt(pgNt)}\n`,
+    's3.nt': `${renderNt(s3Nt)}\n`,
     'obj.nt': `${renderNt(objNt)}\n`,
     'compact.nt': `${renderNt(compactNt)}\n`
   }
 }
 
-const buildContainerCompactorConfig = (nodeId, cluster) => {
+const buildContainerCompactorConfig = (nodeId, compactorIp, cluster) => {
   const nodeNt = {
     node_id: nodeId,
     worker_core_cnt: 1,
     data_dir: '/var/lib/anydb-compact',
     keyspace_prefix: cluster.keyspacePrefix,
     admin_listen: '0.0.0.0:9187',
-    peer_listen: '0.0.0.0:9000',
+    peer_listen: `${compactorIp}:9000`,
     shutdown_grace_ms: cluster.shutdownGraceMs,
     consensus: {
       cluster_id: cluster.clusterId,
@@ -255,17 +297,29 @@ const buildContainerCompactorConfig = (nodeId, cluster) => {
   }
 }
 
-const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir }) => {
+const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir, netSpec, serviceIps }) => {
   const svcLines = []
   const appendService = (svc, role) => {
+    const envLines = [
+      '    environment:',
+      `      CHAOS_PROJECT: "${project}"`,
+      `      CHAOS_CONF_DIR: "${confDir}"`
+    ]
+    if (role === 'anydbd') {
+      envLines.push(
+        '      ANYDB_INIT_USER: "anydb"',
+        '      ANYDB_INIT_PASSWORD: "${CHAOS_PG_PASSWORD:-chaos-test-pw}"'
+      )
+    }
     svcLines.push(
       `  ${svc}:`,
       '    labels:',
       `      anydb.chaos.project: "${project}"`,
       `      anydb.chaos.role: "${role}"`,
-      '    environment:',
-      `      CHAOS_PROJECT: "${project}"`,
-      `      CHAOS_CONF_DIR: "${confDir}"`
+      ...envLines,
+      '    networks:',
+      '      chaos-net:',
+      `        ipv4_address: ${serviceIps[svc]}`
     )
   }
   for (let idx = 1; idx <= nodes; idx += 1) {
@@ -273,7 +327,19 @@ const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir }) => {
   }
   appendService('compact-1', 'anydb-compactd')
   if (haCompact) appendService('compact-2', 'anydb-compactd')
-  return ['services:', ...svcLines, ''].join('\n')
+  return [
+    'services:',
+    ...svcLines,
+    'networks:',
+    '  chaos-net:',
+    '    ipam:',
+    '      driver: default',
+    '      config:',
+    `        - subnet: ${netSpec.subnet}`,
+    `          gateway: ${netSpec.gateway}`,
+    `          ip_range: ${netSpec.ipRange}`,
+    ''
+  ].join('\n')
 }
 
 // Generates an isolated temporary workspace with container-ready --conf-dir
@@ -287,14 +353,11 @@ export const createChaosWorkspace = ({
   shardCount = 4
 } = {}) => {
   const tempDir =
-    baseDir === null
-      ? mkdtempSync(join(tmpdir(), 'anydb-chaos-'))
-      : assertSafeHostDir(baseDir)
+    baseDir === null ? mkdtempSync(join(tmpdir(), 'anydb-chaos-')) : assertSafeHostDir(baseDir)
   mkdirSync(tempDir, { recursive: true })
 
   const projId =
-    project ??
-    `anydb_chaos_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    project ?? `anydb_chaos_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
   const compactorCnt = haCompact ? 2 : 1
   const topo = createClusterTopology({
     baseDir: join(tempDir, 'topo-meta'),
@@ -304,23 +367,37 @@ export const createChaosWorkspace = ({
   })
 
   const confDir = assertSafeHostDir(join(tempDir, 'conf'))
+  const netSpec = deriveChaosSubnet(projId)
   const serviceNames = []
-  for (let idx = 1; idx <= nodes; idx += 1) serviceNames.push(`anydb-${idx}`)
+  const nodeIps = []
+  const serviceIps = {}
+  for (let idx = 1; idx <= nodes; idx += 1) {
+    const svc = `anydb-${idx}`
+    const ip = `${netSpec.prefix}.${10 + idx}`
+    serviceNames.push(svc)
+    nodeIps.push(ip)
+    serviceIps[svc] = ip
+  }
   const compactorNames = haCompact ? ['compact-1', 'compact-2'] : ['compact-1']
+  const compactorIps = compactorNames.map((svc, idx) => {
+    const ip = `${netSpec.prefix}.${21 + idx}`
+    serviceIps[svc] = ip
+    return ip
+  })
 
   const clusterMeta = {
     clusterId: topo.clusterId,
     workerCoreCnt,
     shardCount,
-    ecSpec: '1+0',
+    nodeIps,
     keyspacePrefix: topo.keyspacePrefix,
     leaseTtlMs: 2_000,
     heartbeatMs: 300,
     shutdownGraceMs: 5_000,
-    seedLi: serviceNames.map((svc) => `${svc}:9000`),
-    kvPeerLi: serviceNames.map((svc) => `${svc}:9000`),
-    objPeerLi: serviceNames.map((svc) => `${svc}:9001`),
-    witnessLi: serviceNames.map((svc, idx) => `${idx + 1}@${svc}:9002`)
+    seedLi: nodeIps.map((ip) => `${ip}:9000`),
+    kvPeerLi: nodeIps.map((ip) => `${ip}:9000`),
+    objPeerLi: nodeIps.map((ip) => `${ip}:9001`),
+    witnessLi: nodeIps.map((ip, idx) => `${idx + 1}@${ip}:9002`)
   }
 
   for (let idx = 1; idx <= nodes; idx += 1) {
@@ -335,7 +412,7 @@ export const createChaosWorkspace = ({
   for (let idx = 1; idx <= compactorCnt; idx += 1) {
     const dir = assertSafeHostDir(join(confDir, `compact${idx}`))
     mkdirSync(dir, { recursive: true })
-    const files = buildContainerCompactorConfig(100 + idx, clusterMeta)
+    const files = buildContainerCompactorConfig(100 + idx, compactorIps[idx - 1], clusterMeta)
     for (const [name, content] of Object.entries(files)) {
       writeFileSync(join(dir, name), content, 'utf8')
     }
@@ -344,7 +421,14 @@ export const createChaosWorkspace = ({
   const overridePath = join(tempDir, 'compose.override.yaml')
   writeFileSync(
     overridePath,
-    buildComposeOverrideYaml({ project: projId, nodes, haCompact, confDir }),
+    buildComposeOverrideYaml({
+      project: projId,
+      nodes,
+      haCompact,
+      confDir,
+      netSpec,
+      serviceIps
+    }),
     'utf8'
   )
 
@@ -354,6 +438,8 @@ export const createChaosWorkspace = ({
     overridePath,
     project: projId,
     networkName: `${projId}_chaos-net`,
+    subnet: netSpec.subnet,
+    serviceIps,
     serviceNames,
     compactorNames,
     clusterId: topo.clusterId,
@@ -379,51 +465,648 @@ export const defaultExecRunner = async (cmd, { cwd = CHAOS_DIR, env = {}, check 
   return result
 }
 
-const createContainerProbeClient = ({ exec, composeBase, env }) => {
-  const runCli = async (service, subArgs) => {
-    const res = await exec(
-      [...composeBase, 'exec', '-T', service, '/usr/local/bin/anydb', ...subArgs],
-      { env }
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const splitHostPort = (raw) => {
+  const trimmed = String(raw || '').trim()
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']')
+    if (close < 0 || trimmed[close + 1] !== ':') {
+      throw new Error(`invalid host:port ${JSON.stringify(raw)}`)
+    }
+    const host = trimmed.slice(1, close)
+    const port = Number(trimmed.slice(close + 2))
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`invalid port in ${JSON.stringify(raw)}`)
+    }
+    return { host, port }
+  }
+  const colon = trimmed.lastIndexOf(':')
+  if (colon <= 0) {
+    throw new Error(`invalid host:port ${JSON.stringify(raw)}`)
+  }
+  const host = trimmed.slice(0, colon)
+  const port = Number(trimmed.slice(colon + 1))
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`invalid port in ${JSON.stringify(raw)}`)
+  }
+  return { host, port }
+}
+
+// Executes one SQL query via compat/pg/sqllogictest/wire.js `pgConnect`.
+export const pgQuery = async ({
+  host,
+  port,
+  user = 'anydb',
+  database = 'anydb',
+  password = '',
+  sql,
+  timeoutMs = 15_000,
+  connectImpl = pgConnect
+}) => {
+  const client = await connectImpl({
+    host,
+    port,
+    user,
+    database,
+    password,
+    raw_rows: true,
+    timeout_ms: timeoutMs
+  })
+  try {
+    const res = await client.query(sql)
+    if (res.error) {
+      const sqlstate = res.error.code ? `[${res.error.code}] ` : ''
+      throw new Error(`pg error ${sqlstate}${res.error.message || 'unknown backend error'}`)
+    }
+    return {
+      columns: res.column_li ?? [],
+      rows: res.row_li ?? [],
+      tag: res.tag ?? null
+    }
+  } finally {
+    client.close()
+  }
+}
+
+const parseS3Target = (raw, { defaultAccessKey, defaultSecretKey, defaultRegion }) => {
+  const parsed = new URL(String(raw))
+  let endpoint = ''
+  if (parsed.protocol === 's3:') {
+    if (!parsed.hostname) {
+      throw new Error(`invalid S3 DSN ${JSON.stringify(raw)}`)
+    }
+    endpoint = `http://${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`
+  } else if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    endpoint = `${parsed.protocol}//${parsed.host}`
+  } else {
+    throw new Error(`unsupported S3 URI scheme ${JSON.stringify(parsed.protocol)}`)
+  }
+  const accessKey = parsed.username ? decodeURIComponent(parsed.username) : defaultAccessKey
+  const secretKey = parsed.password ? decodeURIComponent(parsed.password) : defaultSecretKey
+  if (!accessKey || secretKey === undefined || secretKey === null) {
+    throw new Error('S3 target requires valid accessKey and secretKey')
+  }
+  return {
+    endpoint: endpoint.replace(/\/+$/, ''),
+    accessKey,
+    secretKey,
+    region: defaultRegion
+  }
+}
+
+// EngineId::SYS (1 << 6 = 64) | EngineId::PG (1 << 0 = 1), CAP_CLUSTER_ADMIN (1 << 62).
+const ADMIN_TOKEN_ENGINE_MASK = 65n
+const ADMIN_TOKEN_CAP_MASK = 4611686018427387904n
+
+export const createContainerProbeClient = ({
+  exec,
+  composeBase,
+  env,
+  compactorNames = [],
+  keyspacePrefix = 'chaos',
+  pgPassword = env?.CHAOS_PG_PASSWORD ?? 'chaos-test-pw',
+  adminToken = process.env.ANYDB_API_TOKEN ?? null,
+  s3Dsn = process.env.ANYDB_S3_DSN ?? null,
+  s3Endpoint = process.env.ANYDB_S3_ENDPOINT ?? null,
+  s3Endpoints = null,
+  s3Port = null,
+  s3AccessKey = process.env.AWS_ACCESS_KEY_ID ?? process.env.ANYDB_S3_ACCESS_KEY ?? null,
+  s3SecretKey = process.env.AWS_SECRET_ACCESS_KEY ?? process.env.ANYDB_S3_SECRET_KEY ?? null,
+  s3Bucket = process.env.ANYDB_S3_BUCKET ?? null,
+  s3Region = process.env.AWS_DEFAULT_REGION ?? 'us-east-1',
+  fetchImpl = fetch,
+  sleepImpl = defaultSleep,
+  pgConnectImpl = pgConnect,
+  pgQueryImpl = null,
+  readyTimeoutMs = 30_000,
+  pollIntervalMs = 250
+}) => {
+  const compactorSet = new Set(compactorNames)
+  const safePrefix = String(keyspacePrefix).replace(/[^A-Za-z0-9_]/g, '_')
+  const kvTable = `chaos_ledger_${safePrefix}`
+  const fenceTable = `chaos_fence_${safePrefix}`
+  const resolvedBucket = (
+    s3Bucket ?? `chaos-${safePrefix.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`
+  )
+    .slice(0, 63)
+    .replace(/^-+|-+$/g, '0')
+  const bootStateByNode = new Map()
+  const ensuredBuckets = new Set()
+  let schemaReady = false
+  let lastPgNode = null
+  let cachedAdminToken = adminToken
+
+  const resolveMappedEndpoint = async (svc, containerPort) => {
+    const portRes = await exec([...composeBase, 'port', svc, String(containerPort)], { env })
+    const hostPort = portRes.stdout.split('\n')[0]?.trim()
+    if (!hostPort) {
+      throw new Error(`missing mapped port ${containerPort} for ${svc}`)
+    }
+    return hostPort
+  }
+
+  const execSql = async (node, sql) => {
+    lastPgNode = node
+    const hostPort = await resolveMappedEndpoint(node, 5432)
+    const { host, port } = splitHostPort(hostPort)
+    if (pgQueryImpl) {
+      return pgQueryImpl({
+        host,
+        port,
+        user: 'anydb@root',
+        database: 'postgres',
+        password: pgPassword,
+        sql
+      })
+    }
+    return pgQuery({
+      host,
+      port,
+      user: 'anydb@root',
+      database: 'postgres',
+      password: pgPassword,
+      sql,
+      connectImpl: pgConnectImpl
+    })
+  }
+
+  const withPgSession = async (node, fn) => {
+    lastPgNode = node
+    const hostPort = await resolveMappedEndpoint(node, 5432)
+    const { host, port } = splitHostPort(hostPort)
+    if (pgQueryImpl) {
+      return fn((sql) =>
+        pgQueryImpl({
+          host,
+          port,
+          user: 'anydb@root',
+          database: 'postgres',
+          password: pgPassword,
+          sql
+        })
+      )
+    }
+    const conn = await pgConnectImpl({
+      host,
+      port,
+      user: 'anydb@root',
+      database: 'postgres',
+      password: pgPassword,
+      raw_rows: true,
+      timeout_ms: 15_000
+    })
+    try {
+      return await fn(async (sql) => {
+        const res = await conn.query(sql)
+        if (res.error) {
+          const sqlstate = res.error.code ? `[${res.error.code}] ` : ''
+          throw new Error(`pg error ${sqlstate}${res.error.message || 'unknown backend error'}`)
+        }
+        return {
+          columns: res.column_li ?? [],
+          rows: res.row_li ?? [],
+          tag: res.tag ?? null
+        }
+      })
+    } finally {
+      conn.close()
+    }
+  }
+
+  const ensureTables = async (node) => {
+    if (schemaReady) return
+    await execSql(
+      node,
+      `CREATE TABLE IF NOT EXISTS ${kvTable} (k TEXT PRIMARY KEY, v TEXT NOT NULL, gen BIGINT NOT NULL)`
     )
-    return res.stdout ? JSON.parse(res.stdout) : {}
+    await execSql(
+      node,
+      `CREATE TABLE IF NOT EXISTS ${fenceTable} (id TEXT PRIMARY KEY, gen BIGINT NOT NULL, watermark BIGINT NOT NULL)`
+    )
+    await execSql(
+      node,
+      `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', 1, 0) ON CONFLICT (id) DO NOTHING`
+    )
+    schemaReady = true
+  }
+
+  const mintAdminToken = async (node) => {
+    const res = await execSql(
+      node,
+      `SELECT anydb.token_new('chaos', ${ADMIN_TOKEN_ENGINE_MASK}::bigint, ${ADMIN_TOKEN_CAP_MASK}::bigint)::text`
+    )
+    const raw = res.rows?.[0]?.[0]?.trim()
+    if (!raw) return null
+    const token = raw.startsWith('adb1.') ? raw : JSON.parse(raw)?.token
+    if (typeof token === 'string' && token.startsWith('adb1.')) {
+      cachedAdminToken = token
+      return cachedAdminToken
+    }
+    return null
+  }
+
+  const adminGetJson = async (node, path) => {
+    const hostPort = await resolveMappedEndpoint(node, 9187)
+    const fetchWithToken = (token) =>
+      fetchImpl(`http://${hostPort}${path}`, {
+        headers: token ? { authorization: `Bearer ${token}` } : {}
+      })
+
+    let resp = await fetchWithToken(cachedAdminToken)
+    if (resp.status === 401) {
+      const refreshed = await mintAdminToken(node)
+      if (refreshed) {
+        resp = await fetchWithToken(refreshed)
+      }
+    }
+    if (!resp.ok) {
+      throw new Error(`${node} ${path} failed with HTTP ${resp.status}`)
+    }
+    return resp.json()
+  }
+
+  const resolveS3Target = async (node) => {
+    const defaultAccessKey = s3AccessKey ?? encodeRootS3AccessKey(1n, 5)
+    const defaultSecretKey = s3SecretKey ?? pgPassword
+    const perNodeRaw =
+      typeof s3Endpoints === 'function' ? await s3Endpoints(node) : s3Endpoints?.[node]
+    const explicitRaw = perNodeRaw ?? s3Dsn ?? s3Endpoint
+    if (explicitRaw) {
+      return parseS3Target(explicitRaw, {
+        defaultAccessKey,
+        defaultSecretKey,
+        defaultRegion: s3Region
+      })
+    }
+    if (Number.isInteger(s3Port) && s3Port > 0) {
+      const hostPort = await resolveMappedEndpoint(node, s3Port)
+      return parseS3Target(`http://${hostPort}`, {
+        defaultAccessKey,
+        defaultSecretKey,
+        defaultRegion: s3Region
+      })
+    }
+    throw new Error(
+      `missing S3 endpoint/DSN for ${node}; configure --s3-dsn / ANYDB_S3_DSN or s3Port (refusing PG table fallback)`
+    )
+  }
+
+  const ensureS3Bucket = async (target) => {
+    const cacheKey = `${target.endpoint}/${resolvedBucket}`
+    if (ensuredBuckets.has(cacheKey)) return
+    const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}`
+    const headers = signSigV4Headers({
+      method: 'PUT',
+      url,
+      body: '',
+      access_key: target.accessKey,
+      secret_key: target.secretKey,
+      region: target.region
+    })
+    const resp = await fetchImpl(url, { method: 'PUT', headers, body: '' })
+    if (resp.status === 200 || resp.status === 204) {
+      ensuredBuckets.add(cacheKey)
+      return
+    }
+    const text = await resp.text()
+    if (
+      resp.status === 409 &&
+      (text.includes('BucketAlreadyOwnedByYou') || text.includes('BucketAlreadyExists'))
+    ) {
+      ensuredBuckets.add(cacheKey)
+      return
+    }
+    throw new Error(`S3 bucket create ${resolvedBucket} failed with HTTP ${resp.status}: ${text}`)
   }
 
   return {
+    async advanceGeneration(generation, { node = null } = {}) {
+      if (!Number.isInteger(generation) || generation < 1) {
+        throw new Error(`generation must be a positive integer, got ${JSON.stringify(generation)}`)
+      }
+      const targetNode = node ?? lastPgNode
+      if (!targetNode) {
+        throw new Error('advanceGeneration requires a reachable PG node')
+      }
+      await ensureTables(targetNode)
+      await execSql(
+        targetNode,
+        `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', ${generation}, 0) ON CONFLICT (id) DO UPDATE SET gen = EXCLUDED.gen WHERE ${fenceTable}.gen < EXCLUDED.gen`
+      )
+      const checkRes = await execSql(
+        targetNode,
+        `SELECT gen FROM ${fenceTable} WHERE id = 'active'`
+      )
+      const serverGen = Number(checkRes.rows?.[0]?.[0])
+      if (!Number.isFinite(serverGen) || serverGen < generation) {
+        throw new Error(
+          `server fence generation on ${targetNode} failed to advance to ${generation} (got ${serverGen})`
+        )
+      }
+      return serverGen
+    },
     async waitReady(services) {
+      const maxAttempts = Math.max(3, Math.ceil(readyTimeoutMs / Math.max(1, pollIntervalMs)))
       for (const svc of services) {
-        const portRes = await exec([...composeBase, 'port', svc, '9187'], { env })
-        const hostPort = portRes.stdout.split('\n')[0]?.trim()
-        if (!hostPort) {
-          throw new Error(`missing mapped admin port 9187 for ${svc}`)
+        const deadline = Date.now() + readyTimeoutMs
+        let lastErr = 'not ready'
+        let ready = false
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            if (compactorSet.has(svc)) {
+              const psRes = await exec([...composeBase, 'ps', '--status', 'running', '-q', svc], {
+                env,
+                check: false
+              })
+              if (psRes.code !== 0 || !psRes.stdout.trim()) {
+                lastErr = `${svc} container not running`
+              } else {
+                const chkRes = await exec(
+                  [
+                    ...composeBase,
+                    'exec',
+                    '-T',
+                    svc,
+                    '/usr/local/bin/anydb-compactd',
+                    '--conf-dir',
+                    '/etc/anydb',
+                    '--check'
+                  ],
+                  { env, check: false }
+                )
+                if (chkRes.code === 0) {
+                  ready = true
+                  break
+                }
+                lastErr = chkRes.stderr || `${svc} anydb-compactd --check exited ${chkRes.code}`
+              }
+            } else {
+              const portRes = await exec([...composeBase, 'port', svc, '9187'], {
+                env,
+                check: false
+              })
+              const hostPort = portRes.stdout.split('\n')[0]?.trim()
+              if (!hostPort) {
+                lastErr = `missing mapped admin port 9187 for ${svc}`
+              } else {
+                const liveResp = await fetchImpl(`http://${hostPort}/livez`)
+                if (!liveResp.ok) {
+                  lastErr = `/livez HTTP ${liveResp.status}`
+                } else {
+                  const healthResp = await fetchImpl(`http://${hostPort}/healthz`)
+                  if (healthResp.ok) {
+                    ready = true
+                    break
+                  }
+                  lastErr = `/healthz HTTP ${healthResp.status}`
+                }
+              }
+            }
+          } catch (err) {
+            lastErr = err?.message || String(err)
+          }
+
+          if (attempt >= maxAttempts || Date.now() >= deadline) break
+          await sleepImpl(pollIntervalMs)
         }
-        const resp = await fetch(`http://${hostPort}/healthz`)
-        if (!resp.ok) {
-          throw new Error(`${svc} healthz failed with HTTP ${resp.status}`)
+
+        if (!ready) {
+          throw new Error(`${svc} readiness check failed: ${lastErr}`)
         }
       }
     },
-    write: ({ node, op, key, value, expected, hasExpected, generation, seq }) =>
-      runCli(node, [
-        'chaos-write',
-        '--op', op,
-        '--key-hex', keyToHex(key),
-        '--value-hex', value ? keyToHex(value) : '',
-        '--expected-hex', hasExpected && expected ? keyToHex(expected) : '',
-        '--has-expected', hasExpected ? '1' : '0',
-        '--generation', String(generation),
-        '--seq', String(seq)
-      ]),
-    pointRead: ({ node, key }) =>
-      runCli(node, ['chaos-get', '--key-hex', keyToHex(key)]),
-    prefixScan: ({ node, prefix }) =>
-      runCli(node, ['chaos-scan', '--prefix-hex', keyToHex(prefix)]),
-    putObject: ({ node, id, payload }) =>
-      runCli(node, ['chaos-obj-put', '--id', id, '--payload-hex', keyToHex(payload)]),
-    readObject: ({ node, id }) =>
-      runCli(node, ['chaos-obj-get', '--id', id]),
-    sampleConsensus: ({ nodes, step, generation }) =>
-      runCli(nodes[0], ['chaos-consensus', '--step', String(step), '--generation', String(generation)]),
-    nodeBootInfo: ({ node }) => runCli(node, ['chaos-boot-info'])
+    async write({ node, op, key, value, expected, hasExpected, generation, seq }) {
+      await ensureTables(node)
+      const kHex = keyToHex(key)
+      const vHex = value ? keyToHex(value) : ''
+      return withPgSession(node, async (runSql) => {
+        let inTxn = false
+        try {
+          await runSql('BEGIN')
+          inTxn = true
+          const fenceRes = await runSql(
+            `SELECT gen, watermark FROM ${fenceTable} WHERE id = 'active' FOR UPDATE`
+          )
+          if (!fenceRes.rows?.length) {
+            throw new Error(`missing server fence row on ${node}`)
+          }
+          const serverGen = Number(fenceRes.rows[0][0])
+          const serverWatermark = Number(fenceRes.rows[0][1])
+          if (!Number.isFinite(serverGen) || !Number.isFinite(serverWatermark)) {
+            throw new Error(`invalid server fence state on ${node}`)
+          }
+          if (generation < serverGen) {
+            await runSql('ROLLBACK')
+            inTxn = false
+            return {
+              ok: false,
+              fenced: true,
+              reason: 'stale_generation',
+              serverGeneration: serverGen
+            }
+          }
+
+          if (op === 'delete') {
+            await runSql(`DELETE FROM ${kvTable} WHERE k = '${kHex}'`)
+          } else if (op === 'cas') {
+            if (!hasExpected || expected === null || expected === undefined) {
+              const res = await runSql(
+                `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ON CONFLICT (k) DO NOTHING RETURNING k`
+              )
+              if (res.rows.length === 0) {
+                await runSql('ROLLBACK')
+                inTxn = false
+                return { ok: false, fenced: false, reason: 'cas_mismatch' }
+              }
+            } else {
+              const eHex = keyToHex(expected)
+              const res = await runSql(
+                `UPDATE ${kvTable} SET v = '${vHex}', gen = ${generation} WHERE k = '${kHex}' AND v = '${eHex}' RETURNING k`
+              )
+              if (res.rows.length === 0) {
+                await runSql('ROLLBACK')
+                inTxn = false
+                return { ok: false, fenced: false, reason: 'cas_mismatch' }
+              }
+            }
+          } else {
+            await runSql(
+              `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, gen = EXCLUDED.gen`
+            )
+          }
+
+          const nextWatermark = Math.max(serverWatermark + 1, seq)
+          const wmRes = await runSql(
+            `UPDATE ${fenceTable} SET watermark = ${nextWatermark} WHERE id = 'active' RETURNING watermark`
+          )
+          const committedWatermark = Number(wmRes.rows?.[0]?.[0] ?? nextWatermark)
+          await runSql('COMMIT')
+          inTxn = false
+          return { ok: true, generation, commitWatermark: committedWatermark, ackPosition: seq }
+        } catch (err) {
+          if (inTxn) {
+            try {
+              await runSql('ROLLBACK')
+            } catch {
+              // Ignore rollback failure on broken session.
+            }
+          }
+          throw err
+        }
+      })
+    },
+    async pointRead({ node, key }) {
+      await ensureTables(node)
+      const kHex = keyToHex(key)
+      const res = await execSql(node, `SELECT v FROM ${kvTable} WHERE k = '${kHex}'`)
+      if (res.rows.length === 0) return { present: false, value: null }
+      return { present: true, value: hexToBytes(res.rows[0][0]) }
+    },
+    async prefixScan({ node, prefix }) {
+      await ensureTables(node)
+      const pHex = keyToHex(prefix)
+      const res = await execSql(
+        node,
+        `SELECT k, v FROM ${kvTable} WHERE k LIKE '${pHex}%' ORDER BY k ASC`
+      )
+      return res.rows.map(([kHex, vHex]) => ({
+        key: hexToBytes(kHex),
+        value: hexToBytes(vHex)
+      }))
+    },
+    async putObject({ node, id, payload }) {
+      const target = await resolveS3Target(node)
+      await ensureS3Bucket(target)
+      const body = payload instanceof Uint8Array ? payload : Buffer.from(payload)
+      const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
+      const headers = signSigV4Headers({
+        method: 'PUT',
+        url,
+        body,
+        access_key: target.accessKey,
+        secret_key: target.secretKey,
+        region: target.region
+      })
+      const resp = await fetchImpl(url, { method: 'PUT', headers, body })
+      if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(
+          `S3 PUT ${resolvedBucket}/${id} on ${node} failed (HTTP ${resp.status}): ${text}`
+        )
+      }
+      return { id, nodeId: node, sha256: sha256Hex(body), size: body.length }
+    },
+    async readObject({ node, id }) {
+      const target = await resolveS3Target(node)
+      const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
+      const headers = signSigV4Headers({
+        method: 'GET',
+        url,
+        body: '',
+        access_key: target.accessKey,
+        secret_key: target.secretKey,
+        region: target.region
+      })
+      const resp = await fetchImpl(url, { method: 'GET', headers })
+      if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(
+          `S3 GET ${resolvedBucket}/${id} on ${node} failed (HTTP ${resp.status}): ${text}`
+        )
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer())
+      return { id, nodeId: node, sha256: sha256Hex(bytes), size: bytes.length }
+    },
+    async sampleConsensus({ nodes, step }) {
+      const samples = []
+      for (const node of nodes) {
+        const st = await adminGetJson(node, '/api/v1/witness/status')
+        if (!st || typeof st !== 'object') {
+          throw new Error(`invalid witness status from ${node}: ${JSON.stringify(st)}`)
+        }
+        if (typeof st.self_id !== 'number' || !Number.isFinite(st.self_id)) {
+          throw new Error(`invalid witness status from ${node}: missing numeric self_id`)
+        }
+        if (!Array.isArray(st.member_li) || st.member_li.length === 0) {
+          throw new Error(`invalid witness status from ${node}: missing non-empty member_li`)
+        }
+        if (!Array.isArray(st.comm_peer_li)) {
+          throw new Error(`invalid witness status from ${node}: missing comm_peer_li`)
+        }
+        if (typeof st.fenced !== 'boolean') {
+          throw new Error(`invalid witness status from ${node}: missing boolean fenced`)
+        }
+        if (
+          st.committed_slot !== null &&
+          (typeof st.committed_slot !== 'number' || !Number.isFinite(st.committed_slot))
+        ) {
+          throw new Error(`invalid witness status from ${node}: invalid committed_slot`)
+        }
+        if (!Number.isInteger(st.term) || st.term < 0) {
+          throw new Error(`invalid witness status from ${node}: invalid term`)
+        }
+        if (!Number.isInteger(st.member_epoch) || st.member_epoch < 0) {
+          throw new Error(`invalid witness status from ${node}: invalid member_epoch`)
+        }
+
+        const members = [...st.member_li].map(String).sort()
+        samples.push({
+          nodeId: node,
+          selfId: st.self_id,
+          localAddr: st.local_addr ?? null,
+          step,
+          term: st.term,
+          memberEpoch: st.member_epoch,
+          commitWatermark: st.committed_slot ?? 0,
+          quorumCommitted: !st.fenced && st.committed_slot !== null,
+          fenced: st.fenced,
+          members,
+          commPeers: [...st.comm_peer_li].map(String).sort()
+        })
+      }
+      return samples
+    },
+    async nodeBootInfo({ node }) {
+      const probeStartMs = Date.now()
+      const hostPort = await resolveMappedEndpoint(node, 9187)
+      const liveResp = await fetchImpl(`http://${hostPort}/livez`)
+      if (!liveResp.ok) {
+        throw new Error(`${node} livez failed with HTTP ${liveResp.status}`)
+      }
+      const healthResp = await fetchImpl(`http://${hostPort}/healthz`)
+      if (!healthResp.ok) {
+        throw new Error(`${node} healthz failed with HTTP ${healthResp.status}`)
+      }
+      const psRes = await exec([...composeBase, 'ps', '-q', node], { env, check: false })
+      const cid = psRes.stdout.split('\n')[0]?.trim()
+      if (psRes.code !== 0 || !cid) {
+        throw new Error(`missing running container id for ${node}`)
+      }
+      const inspectRes = await exec(['docker', 'inspect', '-f', '{{.State.StartedAt}}', cid], {
+        env,
+        check: false
+      })
+      const startedAtRaw = inspectRes.stdout.trim()
+      const startedAtMs = Date.parse(startedAtRaw)
+      if (inspectRes.code !== 0 || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+        throw new Error(
+          `failed to inspect StartedAt for ${node} (${cid}): ${inspectRes.stderr || startedAtRaw}`
+        )
+      }
+      const prev = bootStateByNode.get(node)
+      const bootId =
+        prev && startedAtRaw !== prev.startedAtRaw && startedAtMs <= prev.bootId
+          ? prev.bootId + 1
+          : startedAtMs
+      bootStateByNode.set(node, { bootId, startedAtRaw })
+      return {
+        bootId,
+        startedAt: startedAtRaw,
+        probeMs: Math.max(0, Date.now() - probeStartMs)
+      }
+    }
   }
 }
 
@@ -431,9 +1114,18 @@ const createContainerProbeClient = ({ exec, composeBase, env }) => {
 export const buildFaultSchedule = (rounds, { nodes, haCompact, scenario = 'default' }) => {
   if (rounds < 1) return []
   const rPause = Math.max(1, Math.min(rounds, Math.round(rounds * 0.2) || 1))
-  const rKill = Math.max(Math.min(rounds, rPause + 1), Math.min(rounds, Math.round(rounds * 0.45) || 1))
-  const rNet = Math.max(Math.min(rounds, rKill + 1), Math.min(rounds, Math.round(rounds * 0.7) || 1))
-  const rCompact = Math.max(Math.min(rounds, rNet + 1), Math.min(rounds, Math.round(rounds * 0.85) || 1))
+  const rKill = Math.max(
+    Math.min(rounds, rPause + 1),
+    Math.min(rounds, Math.round(rounds * 0.45) || 1)
+  )
+  const rNet = Math.max(
+    Math.min(rounds, rKill + 1),
+    Math.min(rounds, Math.round(rounds * 0.7) || 1)
+  )
+  const rCompact = Math.max(
+    Math.min(rounds, rNet + 1),
+    Math.min(rounds, Math.round(rounds * 0.85) || 1)
+  )
 
   const schedule = [
     { round: rPause, kind: 'pause', target: nodes === 5 ? 'anydb-4' : 'anydb-2' },
@@ -457,10 +1149,7 @@ const pickEntryOp = (rng, currentVal) => {
 }
 
 const assertIf275CleanLogs = async ({ exec, composeBase, env, serviceNames }) => {
-  const logRes = await exec(
-    [...composeBase, 'logs', '--no-color', ...serviceNames],
-    { env }
-  )
+  const logRes = await exec([...composeBase, 'logs', '--no-color', ...serviceNames], { env })
   const combined = `${logRes.stdout}\n${logRes.stderr}`
   if (IF275_CEILING_ERR_RE.test(combined)) {
     throw new Error(
@@ -474,6 +1163,7 @@ const runFaultEvent = async ({
   composeBase,
   profiles,
   serviceNames,
+  serviceIps,
   env,
   networkName,
   exec,
@@ -505,6 +1195,8 @@ const runFaultEvent = async ({
       signal: 'SIGKILL'
     })
     generationRef.value += 1
+    const surviving = [...healthySet][0]
+    await client.advanceGeneration?.(generationRef.value, { node: surviving })
 
     const fencedKey = scopedKey(ledger.namespace, `fenced-${fault.round}`)
     const fencedSeq = ledger.beginWrite({
@@ -517,7 +1209,6 @@ const runFaultEvent = async ({
       expectFenced: true,
       startedAtNs: fault.round * 1_000_000 + 100
     })
-    const surviving = [...healthySet][0]
     const fencedResp = await client.write({
       node: surviving,
       op: 'put',
@@ -543,6 +1234,7 @@ const runFaultEvent = async ({
       })
     }
 
+    const rejoinStartedMs = Date.now()
     await exec([...composeBase, 'up', '-d', '--wait', fault.target], { env })
     healthySet.add(fault.target)
     await client.waitReady([fault.target])
@@ -552,7 +1244,10 @@ const runFaultEvent = async ({
       rejoinedNodeId: fault.target,
       priorBootId: priorInfo.bootId,
       newBootId: postInfo.bootId,
-      catchupMs: postInfo.catchupMs ?? 120
+      catchupMs:
+        typeof postInfo.catchupMs === 'number'
+          ? postInfo.catchupMs
+          : Math.max(0, Date.now() - rejoinStartedMs)
     })
     return
   }
@@ -563,10 +1258,18 @@ const runFaultEvent = async ({
       check: false
     })
     const containerRef = cidRes.stdout || `${env.COMPOSE_PROJECT_NAME}-${fault.target}-1`
+    const targetIp = serviceIps?.[fault.target]
     healthySet.delete(fault.target)
     await exec(['docker', 'network', 'disconnect', networkName, containerRef], { env })
     generationRef.value += 1
-    await exec(['docker', 'network', 'connect', networkName, containerRef], { env })
+    const surviving = [...healthySet][0]
+    await client.advanceGeneration?.(generationRef.value, { node: surviving })
+    await exec(
+      targetIp
+        ? ['docker', 'network', 'connect', '--ip', targetIp, networkName, containerRef]
+        : ['docker', 'network', 'connect', networkName, containerRef],
+      { env }
+    )
     healthySet.add(fault.target)
     await client.waitReady([fault.target])
     return
@@ -602,12 +1305,11 @@ const runFaultEvent = async ({
       })
     }
     generationRef.value += 1
-    await exec(
-      [...composeBase, ...profiles, 'up', '-d', '--wait', ...serviceNames],
-      { env }
-    )
+    const restartStartedMs = Date.now()
+    await exec([...composeBase, ...profiles, 'up', '-d', '--wait', ...serviceNames], { env })
     for (const svc of serviceNames) healthySet.add(svc)
     await client.waitReady(serviceNames)
+    await client.advanceGeneration?.(generationRef.value, { node: serviceNames[0] })
     for (const svc of serviceNames) {
       const priorInfo = priorBoots.get(svc)
       const postInfo = await client.nodeBootInfo({ node: svc })
@@ -616,7 +1318,10 @@ const runFaultEvent = async ({
         rejoinedNodeId: svc,
         priorBootId: priorInfo.bootId,
         newBootId: postInfo.bootId,
-        catchupMs: postInfo.catchupMs ?? 120
+        catchupMs:
+          typeof postInfo.catchupMs === 'number'
+            ? postInfo.catchupMs
+            : Math.max(0, Date.now() - restartStartedMs)
       })
     }
   }
@@ -658,13 +1363,38 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
     '-f',
     workspace.overridePath
   ]
+  const pgPassword = rawOptions.pgPassword ?? process.env.CHAOS_PG_PASSWORD ?? 'chaos-test-pw'
   const env = {
     CHAOS_CONF_DIR: workspace.confDir,
-    COMPOSE_PROJECT_NAME: workspace.project
+    COMPOSE_PROJECT_NAME: workspace.project,
+    CHAOS_PG_PASSWORD: pgPassword
   }
   const client =
     deps.clientFactory?.({ workspace, options, exec, composeBase, env }) ??
-    createContainerProbeClient({ exec, composeBase, env })
+    createContainerProbeClient({
+      exec,
+      composeBase,
+      env,
+      compactorNames: workspace.compactorNames,
+      keyspacePrefix: workspace.keyspacePrefix,
+      pgPassword,
+      adminToken: rawOptions.adminToken ?? process.env.ANYDB_API_TOKEN ?? null,
+      s3Dsn: rawOptions.s3Dsn ?? process.env.ANYDB_S3_DSN ?? null,
+      s3Endpoint: rawOptions.s3Endpoint ?? process.env.ANYDB_S3_ENDPOINT ?? null,
+      s3Endpoints: rawOptions.s3Endpoints ?? null,
+      s3Port: rawOptions.s3Port ?? 9010,
+      s3AccessKey:
+        rawOptions.s3AccessKey ??
+        process.env.AWS_ACCESS_KEY_ID ??
+        process.env.ANYDB_S3_ACCESS_KEY ??
+        null,
+      s3SecretKey:
+        rawOptions.s3SecretKey ??
+        process.env.AWS_SECRET_ACCESS_KEY ??
+        process.env.ANYDB_S3_SECRET_KEY ??
+        null,
+      s3Bucket: rawOptions.s3Bucket ?? process.env.ANYDB_S3_BUCKET ?? null
+    })
 
   const ledger = new WriteLedger({
     namespace: namespaceCreate(`chaos-${options.nodes}`)
@@ -695,6 +1425,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
           composeBase,
           profiles,
           serviceNames: workspace.serviceNames,
+          serviceIps: workspace.serviceIps,
           env,
           networkName: workspace.networkName,
           exec,
@@ -849,10 +1580,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
     const shouldKeep = failed && options.keepOnFail
     if (!shouldKeep) {
       try {
-        await exec(
-          [...composeBase, ...ALL_PROFILE_ARGS, 'down', '-v', '--remove-orphans'],
-          { env }
-        )
+        await exec([...composeBase, ...ALL_PROFILE_ARGS, 'down', '-v', '--remove-orphans'], { env })
       } catch (err) {
         downErr = err
       } finally {
