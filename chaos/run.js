@@ -941,7 +941,14 @@ export const createContainerProbeClient = ({
           const wmRes = await runSql(
             `UPDATE ${fenceTable} SET watermark = ${nextWatermark} WHERE id = 'active' RETURNING watermark`
           )
-          const committedWatermark = Number(wmRes.rows?.[0]?.[0] ?? nextWatermark)
+          const rawWatermark = wmRes.rows?.[0]?.[0]
+          const committedWatermark =
+            rawWatermark === undefined || rawWatermark === null || rawWatermark === ''
+              ? NaN
+              : Number(rawWatermark)
+          if (!Number.isFinite(committedWatermark)) {
+            throw new Error(`invalid server RETURNING watermark on ${node}`)
+          }
           await runSql('COMMIT')
           inTxn = false
           return { ok: true, generation, commitWatermark: committedWatermark, ackPosition: seq }

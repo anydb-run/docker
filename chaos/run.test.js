@@ -1379,4 +1379,31 @@ describe('docker/chaos/run.js', () => {
       ).rejects.toThrow(tc.err)
     }
   })
+
+  test('container probe client fails closed when server UPDATE RETURNING watermark omits row', async () => {
+    const client = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'wm_probe'],
+      env: {},
+      pgQueryImpl: async ({ sql }) => {
+        if (sql.includes('SELECT gen, watermark FROM chaos_fence_')) {
+          return { columns: ['gen', 'watermark'], rows: [['1', '0']], tag: 'SELECT 1' }
+        }
+        if (sql.includes('UPDATE chaos_fence_') && sql.includes('RETURNING watermark')) {
+          return { columns: ['watermark'], rows: [], tag: 'UPDATE 1' }
+        }
+        return { columns: [], rows: [], tag: 'OK' }
+      }
+    })
+    await expect(
+      client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k-wm'),
+        value: Buffer.from('v-wm'),
+        generation: 1,
+        seq: 7
+      })
+    ).rejects.toThrow(/invalid server RETURNING watermark/)
+  })
 })
