@@ -37,7 +37,8 @@ const createMockRig = ({
   corruptReadOnce = false,
   failCommandMatch = null,
   captureConfSnapshot = false,
-  logsOutput = ''
+  logsOutput = '',
+  fenceStateOverride = null
 } = {}) => {
   const calls = []
   const kv = new Map()
@@ -105,7 +106,7 @@ const createMockRig = ({
       },
       async write({ op, key, value, expected, hasExpected, generation, seq }) {
         if (generation < currentGen) {
-          return { ok: false, fenced: true, reason: 'stale_generation' }
+          return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
         }
         const kHex = keyToHex(key)
         const existing = kv.get(kHex) ?? null
@@ -149,6 +150,12 @@ const createMockRig = ({
       async readObject({ node, id }) {
         const obj = objects.get(id)
         return { id, nodeId: node, sha256: obj.sha256, size: obj.size }
+      },
+      async readFenceState() {
+        if (fenceStateOverride) {
+          return fenceStateOverride({ gen: currentGen, watermark })
+        }
+        return { id: 'active', gen: currentGen, watermark }
       },
       async sampleConsensus({ nodes, step, generation }) {
         const members = [...nodes].sort()
@@ -640,11 +647,15 @@ describe('docker/chaos/run.js', () => {
       }
       const parsed = new URL(url)
       if (parsed.port.startsWith('3901')) {
+        const anydbHdrs = { 'x-amz-request-id': 'req-0001-0000000000000001' }
+        if (init.method === 'HEAD' && parsed.pathname === '/') {
+          return new Response('', { status: 200, headers: anydbHdrs })
+        }
         expect(init.headers?.authorization ?? '').toMatch(/^AWS4-HMAC-SHA256 /)
         const segs = parsed.pathname.split('/').filter(Boolean)
         if (segs.length === 1 && init.method === 'PUT') {
           s3Buckets.add(segs[0])
-          return new Response('', { status: 200 })
+          return new Response('', { status: 200, headers: anydbHdrs })
         }
         if (segs.length === 2 && init.method === 'PUT') {
           expect(s3Buckets.has(segs[0])).toBe(true)
@@ -653,12 +664,17 @@ describe('docker/chaos/run.js', () => {
               ? new Uint8Array(init.body)
               : new Uint8Array(Buffer.from(init.body ?? ''))
           s3Objects.set(`${segs[0]}/${segs[1]}`, raw)
-          return new Response('', { status: 200 })
+          return new Response('', { status: 200, headers: anydbHdrs })
         }
         if (segs.length === 2 && init.method === 'GET') {
           const hit = s3Objects.get(`${segs[0]}/${segs[1]}`)
-          if (!hit) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 })
-          return new Response(hit, { status: 200 })
+          if (!hit) {
+            return new Response('<Error><Code>NoSuchKey</Code></Error>', {
+              status: 404,
+              headers: anydbHdrs
+            })
+          }
+          return new Response(hit, { status: 200, headers: anydbHdrs })
         }
       }
       return new Response('not found', { status: 404 })
@@ -855,7 +871,7 @@ describe('docker/chaos/run.js', () => {
     expect(fenced).toEqual({
       ok: false,
       fenced: true,
-      reason: 'stale_generation',
+      reason: 'fenced_stale_generation',
       serverGeneration: 2
     })
 
@@ -1210,27 +1226,32 @@ describe('docker/chaos/run.js', () => {
             committed_slot: 42
           })
         }
+        const anydbHdrs = { 'x-amz-request-id': 'req-0001-0000000000000001' }
+        if (req.method === 'HEAD' && url.pathname === '/') {
+          return new Response('', { status: 200, headers: anydbHdrs })
+        }
         const segs = url.pathname.split('/').filter(Boolean)
         if (segs.length === 1 && req.method === 'PUT') {
           s3Buckets.add(segs[0])
-          return new Response('', { status: 200 })
+          return new Response('', { status: 200, headers: anydbHdrs })
         }
         if (segs.length === 2 && req.method === 'PUT') {
           if (!s3Buckets.has(segs[0])) return new Response('no bucket', { status: 404 })
           s3Objects.set(`${segs[0]}/${segs[1]}`, new Uint8Array(await req.arrayBuffer()))
-          return new Response('', { status: 200 })
+          return new Response('', { status: 200, headers: anydbHdrs })
         }
         if (segs.length === 2 && req.method === 'GET') {
           const hit = s3Objects.get(`${segs[0]}/${segs[1]}`)
-          if (!hit) return new Response('missing', { status: 404 })
-          return new Response(hit, { status: 200 })
+          if (!hit) return new Response('missing', { status: 404, headers: anydbHdrs })
+          return new Response(hit, { status: 200, headers: anydbHdrs })
         }
         return new Response('not found', { status: 404 })
       }
     })
 
+    let client = null
     try {
-      const client = createContainerProbeClient({
+      client = createContainerProbeClient({
         exec: async (cmd) => {
           if (cmd.includes('port')) {
             const port = cmd[cmd.length - 1]
@@ -1281,7 +1302,7 @@ describe('docker/chaos/run.js', () => {
       expect(fenced).toEqual({
         ok: false,
         fenced: true,
-        reason: 'stale_generation',
+        reason: 'fenced_stale_generation',
         serverGeneration: 3
       })
 
@@ -1302,6 +1323,7 @@ describe('docker/chaos/run.js', () => {
       const boot = await client.nodeBootInfo({ node: 'anydb-1' })
       expect(boot.bootId).toBe(Date.parse('2026-12-31T21:00:00.000Z'))
     } finally {
+      await client?.close?.()
       httpServer.stop(true)
       await new Promise((resolve) => pgServer.close(resolve))
     }
@@ -1405,5 +1427,226 @@ describe('docker/chaos/run.js', () => {
         seq: 7
       })
     ).rejects.toThrow(/invalid server RETURNING watermark/)
+  })
+
+  test('container probe client verifies S3 req-... header by default and allows explicit opt-out', async () => {
+    const reqLog = []
+    let mode = 'stray'
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        reqLog.push({ method: req.method, path: new URL(req.url).pathname })
+        if (mode === 'rustfs') {
+          return new Response('', {
+            status: 403,
+            headers: {
+              server: 'RustFS',
+              'x-amz-request-id': '00000000-0000-0000-0000-000000000001'
+            }
+          })
+        }
+        return new Response('', { status: 200 })
+      }
+    })
+
+    try {
+      const strictClient = createContainerProbeClient({
+        exec: async () => ({ code: 0, stdout: `127.0.0.1:${server.port}`, stderr: '' }),
+        composeBase: ['docker', 'compose', '-p', 's3_verify'],
+        env: {},
+        s3Port: 9010
+      })
+
+      await expect(
+        strictClient.putObject({ node: 'anydb-1', id: 'obj-stray', payload: Buffer.from('x') })
+      ).rejects.toThrow(/is not an AnyDB S3 gateway/)
+      await expect(strictClient.readObject({ node: 'anydb-1', id: 'obj-stray' })).rejects.toThrow(
+        /is not an AnyDB S3 gateway/
+      )
+      expect(reqLog).toEqual([
+        { method: 'HEAD', path: '/' },
+        { method: 'HEAD', path: '/' }
+      ])
+
+      mode = 'rustfs'
+      await expect(
+        strictClient.putObject({ node: 'anydb-1', id: 'obj-rustfs', payload: Buffer.from('x') })
+      ).rejects.toThrow(/refusing reference RustFS endpoint/)
+
+      reqLog.length = 0
+      mode = 'stray'
+      const optOutClient = createContainerProbeClient({
+        exec: async () => ({ code: 0, stdout: `127.0.0.1:${server.port}`, stderr: '' }),
+        composeBase: ['docker', 'compose', '-p', 's3_optout'],
+        env: {},
+        s3Port: 9010,
+        verifyS3: false
+      })
+      await optOutClient.putObject({
+        node: 'anydb-1',
+        id: 'obj-optout',
+        payload: Buffer.from('ok')
+      })
+      expect(reqLog.some((r) => r.method === 'HEAD')).toBe(false)
+      expect(reqLog.some((r) => r.method === 'PUT')).toBe(true)
+
+      reqLog.length = 0
+      const optOutByFn = createContainerProbeClient({
+        exec: async () => ({ code: 0, stdout: `127.0.0.1:${server.port}`, stderr: '' }),
+        composeBase: ['docker', 'compose', '-p', 's3_optout_fn'],
+        env: {},
+        s3Port: 9010,
+        verifyS3Endpoint: false
+      })
+      await optOutByFn.putObject({
+        node: 'anydb-1',
+        id: 'obj-optout-2',
+        payload: Buffer.from('ok')
+      })
+      expect(reqLog.some((r) => r.method === 'HEAD')).toBe(false)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('container probe client pools PG sessions, reconnects once pre-BEGIN, and never retries mid-txn', async () => {
+    let connCount = 0
+    let failMode = 'none'
+    let serverGen = 1
+    let serverWm = 0
+    const kv = new Map()
+
+    const client = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'pool_probe'],
+      env: {},
+      pgConnectImpl: async () => {
+        connCount += 1
+        const cid = connCount
+        return {
+          async query(sql) {
+            const trimmed = sql.trim()
+            if (failMode === 'idle_first_packet' && cid === 1 && trimmed === 'BEGIN') {
+              failMode = 'none'
+              throw new Error('ECONNRESET on stale idle socket')
+            }
+            if (failMode === 'mid_txn_insert' && trimmed.startsWith('INSERT INTO chaos_ledger_')) {
+              throw new Error('ECONNRESET mid-txn')
+            }
+            if (trimmed.includes('DO UPDATE SET gen')) {
+              const m = /VALUES \('active', (\d+), 0\)/.exec(trimmed)
+              if (m) serverGen = Math.max(serverGen, Number(m[1]))
+              return { column_li: [], row_li: [], tag: 'INSERT 0 1' }
+            }
+            if (trimmed.startsWith('SELECT gen, watermark')) {
+              return {
+                column_li: ['gen', 'watermark'],
+                row_li: [[String(serverGen), String(serverWm)]],
+                tag: 'SELECT 1'
+              }
+            }
+            if (trimmed.includes('INSERT INTO chaos_ledger_')) {
+              const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(trimmed)
+              if (m) kv.set(m[1], m[2])
+              return { column_li: [], row_li: [], tag: 'INSERT 0 1' }
+            }
+            if (trimmed.includes('RETURNING watermark')) {
+              const m = /SET watermark = (\d+)/.exec(trimmed)
+              if (m) serverWm = Number(m[1])
+              return { column_li: ['watermark'], row_li: [[String(serverWm)]], tag: 'UPDATE 1' }
+            }
+            if (trimmed.startsWith('SELECT v FROM chaos_ledger_')) {
+              const m = /WHERE k = '([^']*)'/.exec(trimmed)
+              const hit = m ? kv.get(m[1]) : undefined
+              return {
+                column_li: ['v'],
+                row_li: hit ? [[hit]] : [],
+                tag: hit ? 'SELECT 1' : 'SELECT 0'
+              }
+            }
+            return { column_li: [], row_li: [], tag: 'OK' }
+          },
+          close() {}
+        }
+      }
+    })
+
+    try {
+      await client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k1'),
+        value: Buffer.from('v1'),
+        generation: 1,
+        seq: 1
+      })
+      await client.pointRead({ node: 'anydb-1', key: Buffer.from('k1') })
+      await client.advanceGeneration(2, { node: 'anydb-1' })
+      const fence = await client.readFenceState({ node: 'anydb-1' })
+      expect(fence).toEqual({ id: 'active', gen: 2, watermark: 1 })
+      expect(connCount).toBe(1)
+
+      // Idle socket #1 fails on BEGIN -> reconnects once to #2 and succeeds.
+      failMode = 'idle_first_packet'
+      const res = await client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k2'),
+        value: Buffer.from('v2'),
+        generation: 2,
+        seq: 2
+      })
+      expect(res).toEqual({ ok: true, generation: 2, commitWatermark: 2, ackPosition: 2 })
+      expect(connCount).toBe(2)
+
+      // Mid-transaction error after BEGIN must NOT retry.
+      failMode = 'mid_txn_insert'
+      await expect(
+        client.write({
+          node: 'anydb-1',
+          op: 'put',
+          key: Buffer.from('k3'),
+          value: Buffer.from('v3'),
+          generation: 2,
+          seq: 3
+        })
+      ).rejects.toThrow('ECONNRESET mid-txn')
+      expect(connCount).toBe(2)
+    } finally {
+      await client.close()
+    }
+  })
+
+  test('runChaos verifies network_disconnect stale-gen probe and fails loudly when readFenceState lags', async () => {
+    const passRig = createMockRig()
+    const passSummary = await runChaos(
+      { nodes: 3, rounds: 10, seed: 7, project: 'anydb_chaos_fence_ok' },
+      { exec: passRig.exec, clientFactory: passRig.clientFactory }
+    )
+    expect(passSummary.serverFence.gen).toBeGreaterThanOrEqual(3)
+    expect(passSummary.serverFence.watermark).toBeGreaterThanOrEqual(10)
+
+    const lagGenRig = createMockRig({
+      fenceStateOverride: ({ watermark }) => ({ id: 'active', gen: 1, watermark })
+    })
+    await expect(
+      runChaos(
+        { nodes: 3, rounds: 10, seed: 7, project: 'anydb_chaos_fence_lag_gen' },
+        { exec: lagGenRig.exec, clientFactory: lagGenRig.clientFactory }
+      )
+    ).rejects.toThrow(/server fence generation 1 lagged/)
+    expect(existsSync(lagGenRig.getTempDir())).toBe(false)
+
+    const lagWmRig = createMockRig({
+      fenceStateOverride: ({ gen }) => ({ id: 'active', gen, watermark: 0 })
+    })
+    await expect(
+      runChaos(
+        { nodes: 3, rounds: 10, seed: 7, project: 'anydb_chaos_fence_lag_wm' },
+        { exec: lagWmRig.exec, clientFactory: lagWmRig.clientFactory }
+      )
+    ).rejects.toThrow(/server watermark 0 lagged/)
+    expect(existsSync(lagWmRig.getTempDir())).toBe(false)
   })
 })

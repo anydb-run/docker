@@ -17,7 +17,12 @@ import {
 import { createClusterTopology, renderNt } from '../../compat/cluster/topology.js'
 import { assertClusterRun } from '../../compat/cluster/verifier.js'
 import { pgConnect } from '../../compat/pg/sqllogictest/wire.js'
-import { encodeRootS3AccessKey, signSigV4Headers } from '../../compat/s3/config.js'
+import {
+  encodeRootS3AccessKey,
+  isAnyDbRequestId,
+  signSigV4Headers,
+  verifyS3Endpoint
+} from '../../compat/s3/config.js'
 
 const CHAOS_DIR = dirname(fileURLToPath(import.meta.url))
 export const COMPOSE_PATH = resolve(CHAOS_DIR, 'compose.yaml')
@@ -579,6 +584,8 @@ export const createContainerProbeClient = ({
   sleepImpl = defaultSleep,
   pgConnectImpl = pgConnect,
   pgQueryImpl = null,
+  verifyS3 = true,
+  verifyS3Endpoint: verifyS3Opt = null,
   readyTimeoutMs = 30_000,
   pollIntervalMs = 250
 }) => {
@@ -593,6 +600,9 @@ export const createContainerProbeClient = ({
     .replace(/^-+|-+$/g, '0')
   const bootStateByNode = new Map()
   const ensuredBuckets = new Set()
+  const verifiedS3Endpoints = new Set()
+  const sessionsByNode = new Map()
+  const effectiveVerifyS3 = verifyS3Opt ?? verifyS3
   let schemaReady = false
   let lastPgNode = null
   let cachedAdminToken = adminToken
@@ -606,36 +616,86 @@ export const createContainerProbeClient = ({
     return hostPort
   }
 
-  const execSql = async (node, sql) => {
-    lastPgNode = node
+  const getNodePool = (node) => {
+    let entry = sessionsByNode.get(node)
+    if (!entry) {
+      entry = { idle: [], active: new Set() }
+      sessionsByNode.set(node, entry)
+    }
+    return entry
+  }
+
+  const acquireSession = async (node, { allowPool = true } = {}) => {
+    const entry = getNodePool(node)
+    if (allowPool && entry.idle.length > 0) {
+      const client = entry.idle.pop()
+      entry.active.add(client)
+      return { client, fromPool: true }
+    }
     const hostPort = await resolveMappedEndpoint(node, 5432)
     const { host, port } = splitHostPort(hostPort)
-    if (pgQueryImpl) {
-      return pgQueryImpl({
-        host,
-        port,
-        user: 'anydb@root',
-        database: 'postgres',
-        password: pgPassword,
-        sql
-      })
-    }
-    return pgQuery({
+    const client = await pgConnectImpl({
       host,
       port,
       user: 'anydb@root',
       database: 'postgres',
       password: pgPassword,
-      sql,
-      connectImpl: pgConnectImpl
+      raw_rows: true,
+      timeout_ms: 15_000
     })
+    entry.active.add(client)
+    return { client, fromPool: false }
+  }
+
+  const releaseSession = (node, client, broken) => {
+    const entry = sessionsByNode.get(node)
+    if (!entry) {
+      try {
+        client.close()
+      } catch {
+        // Ignore close errors on already-evicted session.
+      }
+      return
+    }
+    entry.active.delete(client)
+    if (broken) {
+      try {
+        client.close()
+      } catch {
+        // Ignore close errors on broken socket.
+      }
+      return
+    }
+    entry.idle.push(client)
+  }
+
+  const invalidateNode = (node) => {
+    for (const key of verifiedS3Endpoints) {
+      if (key.startsWith(`${node}:`)) verifiedS3Endpoints.delete(key)
+    }
+    const entry = sessionsByNode.get(node)
+    if (!entry) return
+    sessionsByNode.delete(node)
+    for (const client of [...entry.idle, ...entry.active]) {
+      try {
+        client.close()
+      } catch {
+        // Ignore close errors during node invalidation.
+      }
+    }
+  }
+
+  const closeAllSessions = async () => {
+    for (const node of Array.from(sessionsByNode.keys())) {
+      invalidateNode(node)
+    }
   }
 
   const withPgSession = async (node, fn) => {
     lastPgNode = node
-    const hostPort = await resolveMappedEndpoint(node, 5432)
-    const { host, port } = splitHostPort(hostPort)
     if (pgQueryImpl) {
+      const hostPort = await resolveMappedEndpoint(node, 5432)
+      const { host, port } = splitHostPort(hostPort)
       return fn((sql) =>
         pgQueryImpl({
           host,
@@ -647,47 +707,65 @@ export const createContainerProbeClient = ({
         })
       )
     }
-    const conn = await pgConnectImpl({
-      host,
-      port,
-      user: 'anydb@root',
-      database: 'postgres',
-      password: pgPassword,
-      raw_rows: true,
-      timeout_ms: 15_000
-    })
+    let { client, fromPool } = await acquireSession(node)
+    let broken = false
+    let queryCount = 0
+    const runSql = async (sql) => {
+      let res
+      for (;;) {
+        try {
+          res = await client.query(sql)
+          break
+        } catch (err) {
+          // Only reconnect once on the first packet of a pooled idle socket
+          // (before any SQL/transaction begins); never retry mid-transaction.
+          if (fromPool && queryCount === 0) {
+            releaseSession(node, client, true)
+            broken = true
+            ;({ client, fromPool } = await acquireSession(node, { allowPool: false }))
+            broken = false
+            continue
+          }
+          broken = true
+          if (err && typeof err === 'object') {
+            err.isTransportError = true
+          }
+          throw err
+        }
+      }
+      queryCount += 1
+      if (res?.error) {
+        const sqlstate = res.error.code ? `[${res.error.code}] ` : ''
+        throw new Error(`pg error ${sqlstate}${res.error.message || 'unknown backend error'}`)
+      }
+      return {
+        columns: res?.column_li ?? [],
+        rows: res?.row_li ?? [],
+        tag: res?.tag ?? null
+      }
+    }
     try {
-      return await fn(async (sql) => {
-        const res = await conn.query(sql)
-        if (res.error) {
-          const sqlstate = res.error.code ? `[${res.error.code}] ` : ''
-          throw new Error(`pg error ${sqlstate}${res.error.message || 'unknown backend error'}`)
-        }
-        return {
-          columns: res.column_li ?? [],
-          rows: res.row_li ?? [],
-          tag: res.tag ?? null
-        }
-      })
+      return await fn(runSql)
     } finally {
-      conn.close()
+      releaseSession(node, client, broken)
     }
   }
 
+  const execSql = (node, sql) => withPgSession(node, (runSql) => runSql(sql))
+
   const ensureTables = async (node) => {
     if (schemaReady) return
-    await execSql(
-      node,
-      `CREATE TABLE IF NOT EXISTS ${kvTable} (k TEXT PRIMARY KEY, v TEXT NOT NULL, gen BIGINT NOT NULL)`
-    )
-    await execSql(
-      node,
-      `CREATE TABLE IF NOT EXISTS ${fenceTable} (id TEXT PRIMARY KEY, gen BIGINT NOT NULL, watermark BIGINT NOT NULL)`
-    )
-    await execSql(
-      node,
-      `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', 1, 0) ON CONFLICT (id) DO NOTHING`
-    )
+    await withPgSession(node, async (runSql) => {
+      await runSql(
+        `CREATE TABLE IF NOT EXISTS ${kvTable} (k TEXT PRIMARY KEY, v TEXT NOT NULL, gen BIGINT NOT NULL)`
+      )
+      await runSql(
+        `CREATE TABLE IF NOT EXISTS ${fenceTable} (id TEXT PRIMARY KEY, gen BIGINT NOT NULL, watermark BIGINT NOT NULL)`
+      )
+      await runSql(
+        `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', 1, 0) ON CONFLICT (id) DO NOTHING`
+      )
+    })
     schemaReady = true
   }
 
@@ -752,6 +830,31 @@ export const createContainerProbeClient = ({
     )
   }
 
+  const ensureS3Verified = async (node, target) => {
+    if (!effectiveVerifyS3) return
+    const cacheKey = `${node}:${target.endpoint}`
+    if (verifiedS3Endpoints.has(cacheKey)) return
+    if (typeof effectiveVerifyS3 === 'function') {
+      await effectiveVerifyS3(target.endpoint)
+    } else if (fetchImpl === fetch) {
+      await verifyS3Endpoint(target.endpoint)
+    } else {
+      const res = await fetchImpl(`${target.endpoint}/`, { method: 'HEAD' })
+      const reqId = res.headers.get('x-amz-request-id') ?? ''
+      const server = res.headers.get('server') ?? ''
+      if (/rustfs/i.test(server)) {
+        throw new Error(`refusing reference RustFS endpoint ${target.endpoint} (server: ${server})`)
+      }
+      if (!isAnyDbRequestId(reqId)) {
+        throw new Error(
+          `endpoint ${target.endpoint} is not an AnyDB S3 gateway ` +
+            `(status ${res.status}, x-amz-request-id ${JSON.stringify(reqId)})`
+        )
+      }
+    }
+    verifiedS3Endpoints.add(cacheKey)
+  }
+
   const ensureS3Bucket = async (target) => {
     const cacheKey = `${target.endpoint}/${resolvedBucket}`
     if (ensuredBuckets.has(cacheKey)) return
@@ -790,21 +893,41 @@ export const createContainerProbeClient = ({
         throw new Error('advanceGeneration requires a reachable PG node')
       }
       await ensureTables(targetNode)
-      await execSql(
-        targetNode,
-        `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', ${generation}, 0) ON CONFLICT (id) DO UPDATE SET gen = EXCLUDED.gen WHERE ${fenceTable}.gen < EXCLUDED.gen`
-      )
-      const checkRes = await execSql(
-        targetNode,
-        `SELECT gen FROM ${fenceTable} WHERE id = 'active'`
-      )
-      const serverGen = Number(checkRes.rows?.[0]?.[0])
-      if (!Number.isFinite(serverGen) || serverGen < generation) {
-        throw new Error(
-          `server fence generation on ${targetNode} failed to advance to ${generation} (got ${serverGen})`
-        )
-      }
-      return serverGen
+      return withPgSession(targetNode, async (runSql) => {
+        let inTxn = false
+        try {
+          await runSql('BEGIN')
+          inTxn = true
+          await runSql(
+            `INSERT INTO ${fenceTable} (id, gen, watermark) VALUES ('active', ${generation}, 0) ON CONFLICT (id) DO UPDATE SET gen = EXCLUDED.gen WHERE ${fenceTable}.gen < EXCLUDED.gen`
+          )
+          const checkRes = await runSql(
+            `SELECT gen, watermark FROM ${fenceTable} WHERE id = 'active' FOR UPDATE`
+          )
+          const serverGen = Number(checkRes.rows?.[0]?.[0])
+          const serverWatermark = Number(checkRes.rows?.[0]?.[1])
+          if (!Number.isFinite(serverGen) || serverGen < generation) {
+            throw new Error(
+              `server fence generation on ${targetNode} failed to advance to ${generation} (got ${serverGen})`
+            )
+          }
+          await runSql('COMMIT')
+          inTxn = false
+          return {
+            generation: serverGen,
+            watermark: Number.isFinite(serverWatermark) ? serverWatermark : 0
+          }
+        } catch (err) {
+          if (inTxn && !err?.isTransportError) {
+            try {
+              await runSql('ROLLBACK')
+            } catch {
+              // Ignore rollback failure on broken session.
+            }
+          }
+          throw err
+        }
+      })
     },
     async waitReady(services) {
       const maxAttempts = Math.max(3, Math.ceil(readyTimeoutMs / Math.max(1, pollIntervalMs)))
@@ -903,7 +1026,7 @@ export const createContainerProbeClient = ({
             return {
               ok: false,
               fenced: true,
-              reason: 'stale_generation',
+              reason: 'fenced_stale_generation',
               serverGeneration: serverGen
             }
           }
@@ -953,7 +1076,7 @@ export const createContainerProbeClient = ({
           inTxn = false
           return { ok: true, generation, commitWatermark: committedWatermark, ackPosition: seq }
         } catch (err) {
-          if (inTxn) {
+          if (inTxn && !err?.isTransportError) {
             try {
               await runSql('ROLLBACK')
             } catch {
@@ -963,6 +1086,23 @@ export const createContainerProbeClient = ({
           throw err
         }
       })
+    },
+    async readFenceState({ node = null } = {}) {
+      const targetNode = node ?? lastPgNode
+      if (!targetNode) {
+        throw new Error('readFenceState requires a reachable PG node')
+      }
+      await ensureTables(targetNode)
+      const res = await execSql(
+        targetNode,
+        `SELECT gen, watermark FROM ${fenceTable} WHERE id = 'active'`
+      )
+      if (res.rows.length === 0) return null
+      return {
+        id: 'active',
+        gen: Number(res.rows[0][0]),
+        watermark: Number(res.rows[0][1])
+      }
     },
     async pointRead({ node, key }) {
       await ensureTables(node)
@@ -985,6 +1125,7 @@ export const createContainerProbeClient = ({
     },
     async putObject({ node, id, payload }) {
       const target = await resolveS3Target(node)
+      await ensureS3Verified(node, target)
       await ensureS3Bucket(target)
       const body = payload instanceof Uint8Array ? payload : Buffer.from(payload)
       const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
@@ -1007,6 +1148,7 @@ export const createContainerProbeClient = ({
     },
     async readObject({ node, id }) {
       const target = await resolveS3Target(node)
+      await ensureS3Verified(node, target)
       const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
       const headers = signSigV4Headers({
         method: 'GET',
@@ -1113,7 +1255,9 @@ export const createContainerProbeClient = ({
         startedAt: startedAtRaw,
         probeMs: Math.max(0, Date.now() - probeStartMs)
       }
-    }
+    },
+    invalidateNode,
+    close: closeAllSessions
   }
 }
 
@@ -1194,6 +1338,7 @@ const runFaultEvent = async ({
     const priorInfo = await client.nodeBootInfo({ node: fault.target })
     healthySet.delete(fault.target)
     await exec([...composeBase, 'kill', '-s', 'SIGKILL', fault.target], { env })
+    client.invalidateNode?.(fault.target)
     processExits.push({
       nodeId: fault.target,
       role: 'anydbd',
@@ -1235,7 +1380,7 @@ const runFaultEvent = async ({
       })
     } else {
       ledger.recordAbort(fencedSeq, {
-        reason: fencedResp.reason ?? 'stale_generation',
+        reason: fencedResp.reason ?? 'fenced_stale_generation',
         fencedRejected: fencedResp.fenced ?? true,
         finishedAtNs: fault.round * 1_000_000 + 200
       })
@@ -1268,9 +1413,47 @@ const runFaultEvent = async ({
     const targetIp = serviceIps?.[fault.target]
     healthySet.delete(fault.target)
     await exec(['docker', 'network', 'disconnect', networkName, containerRef], { env })
+    client.invalidateNode?.(fault.target)
     generationRef.value += 1
     const surviving = [...healthySet][0]
     await client.advanceGeneration?.(generationRef.value, { node: surviving })
+
+    const fencedKey = scopedKey(ledger.namespace, `fenced-net-${fault.round}`)
+    const fencedSeq = ledger.beginWrite({
+      op: 'put',
+      key: fencedKey,
+      value: `stale-net-${fault.round}`,
+      ownerId: fault.target,
+      generation: generationRef.value - 1,
+      targetNode: fault.target,
+      expectFenced: true,
+      startedAtNs: fault.round * 1_000_000 + 150
+    })
+    const fencedResp = await client.write({
+      node: surviving,
+      op: 'put',
+      key: fencedKey,
+      value: Buffer.from(`stale-net-${fault.round}`),
+      expected: null,
+      hasExpected: false,
+      generation: generationRef.value - 1,
+      seq: fencedSeq
+    })
+    if (fencedResp.ok) {
+      ledger.commitAck(fencedSeq, {
+        generation: fencedResp.generation ?? generationRef.value - 1,
+        commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
+        finishedAtNs: fault.round * 1_000_000 + 250,
+        ackPosition: fencedResp.ackPosition ?? fencedSeq
+      })
+    } else {
+      ledger.recordAbort(fencedSeq, {
+        reason: fencedResp.reason ?? 'fenced_stale_generation',
+        fencedRejected: fencedResp.fenced ?? true,
+        finishedAtNs: fault.round * 1_000_000 + 250
+      })
+    }
+
     await exec(
       targetIp
         ? ['docker', 'network', 'connect', '--ip', targetIp, networkName, containerRef]
@@ -1303,6 +1486,7 @@ const runFaultEvent = async ({
     }
     await exec([...composeBase, 'stop', ...serviceNames], { env })
     for (const svc of serviceNames) {
+      client.invalidateNode?.(svc)
       processExits.push({
         nodeId: svc,
         role: 'anydbd',
@@ -1400,7 +1584,9 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
         process.env.AWS_SECRET_ACCESS_KEY ??
         process.env.ANYDB_S3_SECRET_KEY ??
         null,
-      s3Bucket: rawOptions.s3Bucket ?? process.env.ANYDB_S3_BUCKET ?? null
+      s3Bucket: rawOptions.s3Bucket ?? process.env.ANYDB_S3_BUCKET ?? null,
+      verifyS3: rawOptions.verifyS3 ?? true,
+      verifyS3Endpoint: rawOptions.verifyS3Endpoint ?? null
     })
 
   const ledger = new WriteLedger({
@@ -1556,8 +1742,43 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       })
     }
 
+    let serverFence = null
+    if (typeof client.readFenceState === 'function') {
+      const fenceNode = [...healthySet][0]
+      if (!fenceNode) {
+        throw new Error('no healthy nodes available to verify server fence watermark')
+      }
+      serverFence = await client.readFenceState({ node: fenceNode })
+      if (
+        !serverFence ||
+        !Number.isFinite(serverFence.gen) ||
+        !Number.isFinite(serverFence.watermark)
+      ) {
+        throw new Error(`missing or invalid server fence state on ${fenceNode}`)
+      }
+      if (serverFence.gen < generationRef.value) {
+        throw new Error(
+          `server fence generation ${serverFence.gen} lagged behind generation ${generationRef.value}`
+        )
+      }
+      const snapshot = ledger.snapshot()
+      const maxAckedWm = snapshot.ops.reduce(
+        (acc, item) =>
+          item.state === 'acked' && typeof item.commit_watermark === 'number'
+            ? Math.max(acc, item.commit_watermark)
+            : acc,
+        0
+      )
+      if (serverFence.watermark < maxAckedWm) {
+        throw new Error(
+          `server watermark ${serverFence.watermark} lagged behind max acked commitWatermark ${maxAckedWm}`
+        )
+      }
+    }
+
     const report = {
       ledger: ledger.snapshot(),
+      serverFence,
       consensusSamples,
       objects: {
         expected: expectedObjects,
@@ -1577,6 +1798,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       shardCount: options.shardCount,
       haCompact: options.haCompact,
       executedFaults,
+      serverFence,
       verification,
       cleanupDone: true
     }
@@ -1584,6 +1806,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
     failed = true
     throw err
   } finally {
+    await client.close?.()
     const shouldKeep = failed && options.keepOnFail
     if (!shouldKeep) {
       try {
