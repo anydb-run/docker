@@ -8,16 +8,16 @@ COPY --from=workerd . worker/workerd/anydb/rs/
 COPY --from=source --exclude=i18n --exclude=.git --exclude=**/.git --exclude=**/target --exclude=**/.env* --exclude=**/node_modules --exclude=**/.codegraph --exclude=worker/workerd --exclude=docker --exclude=issue --exclude=sh --exclude=skill --exclude=**/.cargo/credentials* . .
 
 ENV CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# Build both server/CLI (`app/Cargo.toml`) and standalone stateless compactor (`compact/Cargo.toml`).
+# Build server/CLI (`anydb_srv`, `anydb_cli`) and standalone stateless compactor (`anydb_compact`) from `app/Cargo.toml`.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     target=$(rustc -vV | sed -n 's/^host: //p') && \
     cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_srv -p anydb_cli && \
-    cargo build --target "$target" --manifest-path compact/Cargo.toml --target-dir /src/target/compact --locked -Z build-std=std,panic_abort --release -p anydb_compact && \
+    cargo build --target "$target" --manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_compact && \
     mkdir -p /out && \
     cp /src/target/"$target"/release/anydbd /out/anydbd && \
     cp /src/target/"$target"/release/anydb /out/anydb && \
-    cp /src/target/compact/"$target"/release/anydb-compactd /out/anydb-compactd
+    cp /src/target/"$target"/release/anydb-compactd /out/anydb-compactd
 
 FROM debian:trixie-slim
 

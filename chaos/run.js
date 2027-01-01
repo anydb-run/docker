@@ -38,8 +38,10 @@ export const usageText = () =>
     'Usage: bun docker/chaos/run.js [options]',
     '',
     'Options:',
-    '  --nodes <3|5>             Number of anydbd containers (default: 3)',
+    '  --nodes <3|4|5>           Number of anydbd containers (default: 3)',
     '  --rounds <n>              Number of write/fault rounds (default: 100)',
+    '  --no-faults               Run without fault injection (baseline mode)',
+    '  --baseline-rounds <n>     Run <n> no-fault baseline rounds before fault rounds',
     '  --scenario <name>         Scenario preset: default or if275 (default: default)',
     '  --worker-cores <n>        Override worker_core_cnt per node (if275 default: 2)',
     '  --shards <n>              Override consensus shard_count (if275 default: 16)',
@@ -84,12 +86,22 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
       opts.haCompact = true
     } else if (arg === '--keep-on-fail') {
       opts.keepOnFail = true
+    } else if (arg === '--no-faults') {
+      opts.noFaults = true
+    } else if (arg === '--baseline-rounds' || arg.startsWith('--baseline-rounds=')) {
+      const [raw, nextIdx] = takeFlagValue(argv, idx, '--baseline-rounds')
+      idx = nextIdx
+      const parsed = Number(raw)
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`--baseline-rounds must be a positive integer, got ${JSON.stringify(raw)}`)
+      }
+      opts.baselineRounds = parsed
     } else if (arg === '--nodes' || arg.startsWith('--nodes=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--nodes')
       idx = nextIdx
       const parsed = Number(raw)
-      if (!Number.isInteger(parsed) || (parsed !== 3 && parsed !== 5)) {
-        throw new Error(`--nodes must be 3 or 5, got ${JSON.stringify(raw)}`)
+      if (!Number.isInteger(parsed) || parsed < 3 || parsed > 5) {
+        throw new Error(`--nodes must be 3, 4, or 5, got ${JSON.stringify(raw)}`)
       }
       opts.nodes = parsed
     } else if (arg === '--rounds' || arg.startsWith('--rounds=')) {
@@ -171,7 +183,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
 // Returns compose --profile flags required for the requested topology.
 export const profileArgsForOptions = ({ nodes, haCompact }) => {
   const args = []
-  if (nodes === 5) args.push('--profile', 'five')
+  if (nodes >= 4) args.push('--profile', 'five')
   if (haCompact) args.push('--profile', 'ha-compact')
   return args
 }
@@ -1261,9 +1273,20 @@ export const createContainerProbeClient = ({
   }
 }
 
+const createMonotonicClock = () => {
+  const origin = process.hrtime.bigint()
+  return () => Number(process.hrtime.bigint() - origin) + 1
+}
+
+const ratioOrNull = (num, den) =>
+  typeof num === 'number' && typeof den === 'number' && den > 0 ? num / den : null
+
 // Plans deterministic fault-injection hooks scaled cleanly to round count.
-export const buildFaultSchedule = (rounds, { nodes, haCompact, scenario = 'default' }) => {
-  if (rounds < 1) return []
+export const buildFaultSchedule = (
+  rounds,
+  { nodes, haCompact, scenario = 'default', noFaults = false }
+) => {
+  if (noFaults || rounds < 1) return []
   const rPause = Math.max(1, Math.min(rounds, Math.round(rounds * 0.2) || 1))
   const rKill = Math.max(
     Math.min(rounds, rPause + 1),
@@ -1279,7 +1302,7 @@ export const buildFaultSchedule = (rounds, { nodes, haCompact, scenario = 'defau
   )
 
   const schedule = [
-    { round: rPause, kind: 'pause', target: nodes === 5 ? 'anydb-4' : 'anydb-2' },
+    { round: rPause, kind: 'pause', target: nodes >= 4 ? 'anydb-4' : 'anydb-2' },
     { round: rKill, kind: 'kill', target: 'anydb-3' },
     { round: rNet, kind: 'network_disconnect', target: 'anydb-2' },
     { round: rCompact, kind: 'compact_restart', target: haCompact ? 'compact-2' : 'compact-1' }
@@ -1323,7 +1346,8 @@ const runFaultEvent = async ({
   generationRef,
   rejoins,
   processExits,
-  ledger
+  ledger,
+  nowNs = createMonotonicClock()
 }) => {
   if (fault.kind === 'pause') {
     healthySet.delete(fault.target)
@@ -1351,6 +1375,7 @@ const runFaultEvent = async ({
     await client.advanceGeneration?.(generationRef.value, { node: surviving })
 
     const fencedKey = scopedKey(ledger.namespace, `fenced-${fault.round}`)
+    const fencedStartedAtNs = nowNs()
     const fencedSeq = ledger.beginWrite({
       op: 'put',
       key: fencedKey,
@@ -1359,7 +1384,7 @@ const runFaultEvent = async ({
       generation: generationRef.value - 1,
       targetNode: fault.target,
       expectFenced: true,
-      startedAtNs: fault.round * 1_000_000 + 100
+      startedAtNs: fencedStartedAtNs
     })
     const fencedResp = await client.write({
       node: surviving,
@@ -1371,18 +1396,19 @@ const runFaultEvent = async ({
       generation: generationRef.value - 1,
       seq: fencedSeq
     })
+    const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
       ledger.commitAck(fencedSeq, {
         generation: fencedResp.generation ?? generationRef.value - 1,
         commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
-        finishedAtNs: fault.round * 1_000_000 + 200,
+        finishedAtNs: fencedFinishedAtNs,
         ackPosition: fencedResp.ackPosition ?? fencedSeq
       })
     } else {
       ledger.recordAbort(fencedSeq, {
         reason: fencedResp.reason ?? 'fenced_stale_generation',
         fencedRejected: fencedResp.fenced ?? true,
-        finishedAtNs: fault.round * 1_000_000 + 200
+        finishedAtNs: fencedFinishedAtNs
       })
     }
 
@@ -1419,6 +1445,7 @@ const runFaultEvent = async ({
     await client.advanceGeneration?.(generationRef.value, { node: surviving })
 
     const fencedKey = scopedKey(ledger.namespace, `fenced-net-${fault.round}`)
+    const fencedStartedAtNs = nowNs()
     const fencedSeq = ledger.beginWrite({
       op: 'put',
       key: fencedKey,
@@ -1427,7 +1454,7 @@ const runFaultEvent = async ({
       generation: generationRef.value - 1,
       targetNode: fault.target,
       expectFenced: true,
-      startedAtNs: fault.round * 1_000_000 + 150
+      startedAtNs: fencedStartedAtNs
     })
     const fencedResp = await client.write({
       node: surviving,
@@ -1439,18 +1466,19 @@ const runFaultEvent = async ({
       generation: generationRef.value - 1,
       seq: fencedSeq
     })
+    const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
       ledger.commitAck(fencedSeq, {
         generation: fencedResp.generation ?? generationRef.value - 1,
         commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
-        finishedAtNs: fault.round * 1_000_000 + 250,
+        finishedAtNs: fencedFinishedAtNs,
         ackPosition: fencedResp.ackPosition ?? fencedSeq
       })
     } else {
       ledger.recordAbort(fencedSeq, {
         reason: fencedResp.reason ?? 'fenced_stale_generation',
         fencedRejected: fencedResp.fenced ?? true,
-        finishedAtNs: fault.round * 1_000_000 + 250
+        finishedAtNs: fencedFinishedAtNs
       })
     }
 
@@ -1518,15 +1546,233 @@ const runFaultEvent = async ({
   }
 }
 
+const runWorkloadPhase = async ({
+  rounds,
+  schedule,
+  options,
+  composeBase,
+  profiles,
+  workspace,
+  env,
+  exec,
+  client,
+  healthySet,
+  generationRef,
+  rng,
+  nowNs,
+  ledgerTag,
+  objPrefix,
+  checkIf275Logs
+}) => {
+  const ledger = new WriteLedger({
+    namespace: namespaceCreate(ledgerTag)
+  })
+  const consensusSamples = []
+  const processExits = []
+  const rejoins = []
+  const expectedObjects = []
+  const observedObjects = []
+  const executedFaults = []
+
+  for (let round = 1; round <= rounds; round += 1) {
+    for (const fault of schedule) {
+      if (fault.round !== round) continue
+      await runFaultEvent({
+        fault,
+        composeBase,
+        profiles,
+        serviceNames: workspace.serviceNames,
+        serviceIps: workspace.serviceIps,
+        env,
+        networkName: workspace.networkName,
+        exec,
+        client,
+        healthySet,
+        generationRef,
+        rejoins,
+        processExits,
+        ledger,
+        nowNs
+      })
+      executedFaults.push(fault)
+    }
+
+    const healthyList = [...healthySet]
+    const useRoundRobin = round % 2 === 1
+    const targetNode = useRoundRobin
+      ? healthyList[(round - 1) % healthyList.length]
+      : healthyList[Math.floor(rng() * healthyList.length)]
+    const keyIdx = Math.floor(rng() * KEY_POOL_SIZE)
+    const key = scopedKey(ledger.namespace, `entry-${keyIdx}`)
+    const currentVal = ledger.expectedValue(key)
+    const op = pickEntryOp(rng, currentVal)
+    const payload =
+      op === 'delete'
+        ? null
+        : Buffer.from(`round=${round}:node=${targetNode}:gen=${generationRef.value}`)
+    const hasExpected = op === 'cas'
+    const startedAtNs = nowNs()
+    const seq = ledger.beginWrite({
+      op,
+      key,
+      value: payload,
+      expected: hasExpected ? currentVal : undefined,
+      hasExpected,
+      ownerId: targetNode,
+      generation: generationRef.value,
+      targetNode,
+      startedAtNs
+    })
+
+    const writeRes = await client.write({
+      node: targetNode,
+      op,
+      key,
+      value: payload,
+      expected: currentVal,
+      hasExpected,
+      generation: generationRef.value,
+      seq
+    })
+    const finishedAtNs = nowNs()
+    if (writeRes.ok) {
+      ledger.commitAck(seq, {
+        generation: writeRes.generation ?? generationRef.value,
+        commitWatermark: writeRes.commitWatermark ?? seq,
+        finishedAtNs,
+        ackPosition: writeRes.ackPosition ?? seq
+      })
+    } else if (writeRes.ambiguous) {
+      ledger.recordAmbiguous(seq, {
+        reason: writeRes.reason ?? 'disconnect_before_ack',
+        finishedAtNs
+      })
+    } else {
+      ledger.recordAbort(seq, {
+        reason: writeRes.reason ?? 'aborted',
+        fencedRejected: Boolean(writeRes.fenced),
+        finishedAtNs
+      })
+    }
+
+    if (round === 1 || round % 10 === 0 || round === rounds) {
+      const reader = healthyList[round % healthyList.length]
+      const readRes = await client.pointRead({ node: reader, key })
+      ledger.recordPointRead({
+        key,
+        present: Boolean(readRes.present),
+        value: readRes.value ?? null,
+        readerNode: reader,
+        atNs: nowNs()
+      })
+      const objId = `${objPrefix}-${round}`
+      const objPayload = Buffer.from(`object-payload-${objPrefix}-${round}-${options.seed}`)
+      const putObj = await client.putObject({
+        node: targetNode,
+        id: objId,
+        payload: objPayload
+      })
+      const readObj = await client.readObject({ node: reader, id: objId })
+      expectedObjects.push({
+        id: objId,
+        sha256: putObj.sha256 ?? sha256Hex(objPayload),
+        size: objPayload.length
+      })
+      observedObjects.push(readObj)
+      const samples = await client.sampleConsensus({
+        nodes: healthyList,
+        step: round,
+        generation: generationRef.value
+      })
+      consensusSamples.push(...samples)
+    }
+  }
+
+  const finalPrefix = scopedKey(ledger.namespace, 'entry-')
+  const scanNode = [...healthySet][0]
+  const scanned = await client.prefixScan({ node: scanNode, prefix: finalPrefix })
+  ledger.recordPrefixScan({
+    prefix: finalPrefix,
+    entries: scanned,
+    readerNode: scanNode,
+    atNs: nowNs()
+  })
+
+  if (checkIf275Logs) {
+    await assertIf275CleanLogs({
+      exec,
+      composeBase,
+      env,
+      serviceNames: workspace.serviceNames
+    })
+  }
+
+  let serverFence = null
+  if (typeof client.readFenceState === 'function') {
+    const fenceNode = [...healthySet][0]
+    if (!fenceNode) {
+      throw new Error('no healthy nodes available to verify server fence watermark')
+    }
+    serverFence = await client.readFenceState({ node: fenceNode })
+    if (
+      !serverFence ||
+      !Number.isFinite(serverFence.gen) ||
+      !Number.isFinite(serverFence.watermark)
+    ) {
+      throw new Error(`missing or invalid server fence state on ${fenceNode}`)
+    }
+    if (serverFence.gen < generationRef.value) {
+      throw new Error(
+        `server fence generation ${serverFence.gen} lagged behind generation ${generationRef.value}`
+      )
+    }
+    const snapshot = ledger.snapshot()
+    const maxAckedWm = snapshot.ops.reduce(
+      (acc, item) =>
+        item.state === 'acked' && typeof item.commit_watermark === 'number'
+          ? Math.max(acc, item.commit_watermark)
+          : acc,
+      0
+    )
+    if (serverFence.watermark < maxAckedWm) {
+      throw new Error(
+        `server watermark ${serverFence.watermark} lagged behind max acked commitWatermark ${maxAckedWm}`
+      )
+    }
+  }
+
+  const report = {
+    ledger: ledger.snapshot(),
+    serverFence,
+    consensusSamples,
+    objects: {
+      expected: expectedObjects,
+      observed: observedObjects
+    },
+    processExits,
+    rejoins
+  }
+  const verification = assertClusterRun(report)
+  return {
+    executedFaults,
+    serverFence,
+    verification
+  }
+}
+
 // Executes the complete isolated container chaos lifecycle with guaranteed cleanup.
 export const runChaos = async (rawOptions = {}, deps = {}) => {
   const scenario = rawOptions.scenario ?? 'default'
   const isIf275 = scenario === 'if275'
   const workerCoreCnt = rawOptions.workerCores ?? (isIf275 ? 2 : 1)
   const shardCount = rawOptions.shards ?? (isIf275 ? 16 : 4)
+  const noFaults = Boolean(rawOptions.noFaults)
+  const baselineRounds = noFaults ? 0 : (rawOptions.baselineRounds ?? 0)
   const options = {
     nodes: rawOptions.nodes ?? 3,
     rounds: rawOptions.rounds ?? 100,
+    noFaults,
+    baselineRounds,
     scenario,
     workerCoreCnt,
     shardCount,
@@ -1589,217 +1835,114 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       verifyS3Endpoint: rawOptions.verifyS3Endpoint ?? null
     })
 
-  const ledger = new WriteLedger({
-    namespace: namespaceCreate(`chaos-${options.nodes}`)
-  })
-  const rng = mulberry32(options.seed)
+  const nowNs = createMonotonicClock()
   const healthySet = new Set(workspace.serviceNames)
   const generationRef = { value: 1 }
-  const consensusSamples = []
-  const processExits = []
-  const rejoins = []
-  const expectedObjects = []
-  const observedObjects = []
-  const executedFaults = []
   const schedule = buildFaultSchedule(options.rounds, options)
+  const upTargets =
+    options.nodes === 4 ? [...workspace.serviceNames, ...workspace.compactorNames] : []
   let failed = false
   let downErr = null
   let summary = null
 
   try {
-    await exec([...composeBase, ...profiles, 'up', '-d', '--wait'], { env })
+    await exec([...composeBase, ...profiles, 'up', '-d', '--wait', ...upTargets], { env })
     await client.waitReady([...workspace.serviceNames, ...workspace.compactorNames])
 
-    for (let round = 1; round <= options.rounds; round += 1) {
-      for (const fault of schedule) {
-        if (fault.round !== round) continue
-        await runFaultEvent({
-          fault,
-          composeBase,
-          profiles,
-          serviceNames: workspace.serviceNames,
-          serviceIps: workspace.serviceIps,
-          env,
-          networkName: workspace.networkName,
-          exec,
-          client,
-          healthySet,
-          generationRef,
-          rejoins,
-          processExits,
-          ledger
-        })
-        executedFaults.push(fault)
-      }
-
-      const healthyList = [...healthySet]
-      const useRoundRobin = round % 2 === 1
-      const targetNode = useRoundRobin
-        ? healthyList[(round - 1) % healthyList.length]
-        : healthyList[Math.floor(rng() * healthyList.length)]
-      const keyIdx = Math.floor(rng() * KEY_POOL_SIZE)
-      const key = scopedKey(ledger.namespace, `entry-${keyIdx}`)
-      const currentVal = ledger.expectedValue(key)
-      const op = pickEntryOp(rng, currentVal)
-      const payload =
-        op === 'delete'
-          ? null
-          : Buffer.from(`round=${round}:node=${targetNode}:gen=${generationRef.value}`)
-      const hasExpected = op === 'cas'
-      const startedAtNs = round * 1_000_000
-      const seq = ledger.beginWrite({
-        op,
-        key,
-        value: payload,
-        expected: hasExpected ? currentVal : undefined,
-        hasExpected,
-        ownerId: targetNode,
-        generation: generationRef.value,
-        targetNode,
-        startedAtNs
+    let baseline = null
+    if (options.baselineRounds > 0) {
+      const baselinePhase = await runWorkloadPhase({
+        rounds: options.baselineRounds,
+        schedule: [],
+        options,
+        composeBase,
+        profiles,
+        workspace,
+        env,
+        exec,
+        client,
+        healthySet,
+        generationRef,
+        rng: mulberry32((options.seed ^ 0x9e3779b9) >>> 0),
+        nowNs,
+        ledgerTag: `chaos-${options.nodes}-baseline`,
+        objPrefix: 'baseline-obj',
+        checkIf275Logs: false
       })
-
-      const writeRes = await client.write({
-        node: targetNode,
-        op,
-        key,
-        value: payload,
-        expected: currentVal,
-        hasExpected,
-        generation: generationRef.value,
-        seq
-      })
-      const finishedAtNs = startedAtNs + 50_000
-      if (writeRes.ok) {
-        ledger.commitAck(seq, {
-          generation: writeRes.generation ?? generationRef.value,
-          commitWatermark: writeRes.commitWatermark ?? seq,
-          finishedAtNs,
-          ackPosition: writeRes.ackPosition ?? seq
-        })
-      } else if (writeRes.ambiguous) {
-        ledger.recordAmbiguous(seq, {
-          reason: writeRes.reason ?? 'disconnect_before_ack',
-          finishedAtNs
-        })
-      } else {
-        ledger.recordAbort(seq, {
-          reason: writeRes.reason ?? 'aborted',
-          fencedRejected: Boolean(writeRes.fenced),
-          finishedAtNs
-        })
-      }
-
-      if (round === 1 || round % 10 === 0 || round === options.rounds) {
-        const reader = healthyList[round % healthyList.length]
-        const readRes = await client.pointRead({ node: reader, key })
-        ledger.recordPointRead({
-          key,
-          present: Boolean(readRes.present),
-          value: readRes.value ?? null,
-          readerNode: reader,
-          atNs: finishedAtNs + 10_000
-        })
-        const objId = `obj-${round}`
-        const objPayload = Buffer.from(`object-payload-${round}-${options.seed}`)
-        const putObj = await client.putObject({
-          node: targetNode,
-          id: objId,
-          payload: objPayload
-        })
-        const readObj = await client.readObject({ node: reader, id: objId })
-        expectedObjects.push({
-          id: objId,
-          sha256: putObj.sha256 ?? sha256Hex(objPayload),
-          size: objPayload.length
-        })
-        observedObjects.push(readObj)
-        const samples = await client.sampleConsensus({
-          nodes: healthyList,
-          step: round,
-          generation: generationRef.value
-        })
-        consensusSamples.push(...samples)
+      baseline = {
+        rounds: options.baselineRounds,
+        faultsInjected: 0,
+        metrics: baselinePhase.verification.metrics
       }
     }
 
-    const finalPrefix = scopedKey(ledger.namespace, 'entry-')
-    const scanNode = [...healthySet][0]
-    const scanned = await client.prefixScan({ node: scanNode, prefix: finalPrefix })
-    ledger.recordPrefixScan({
-      prefix: finalPrefix,
-      entries: scanned,
-      readerNode: scanNode,
-      atNs: (options.rounds + 1) * 1_000_000
+    const mainPhase = await runWorkloadPhase({
+      rounds: options.rounds,
+      schedule,
+      options,
+      composeBase,
+      profiles,
+      workspace,
+      env,
+      exec,
+      client,
+      healthySet,
+      generationRef,
+      rng: mulberry32(options.seed),
+      nowNs,
+      ledgerTag: `chaos-${options.nodes}`,
+      objPrefix: 'obj',
+      checkIf275Logs: isIf275
     })
 
-    if (isIf275) {
-      await assertIf275CleanLogs({
-        exec,
-        composeBase,
-        env,
-        serviceNames: workspace.serviceNames
-      })
-    }
-
-    let serverFence = null
-    if (typeof client.readFenceState === 'function') {
-      const fenceNode = [...healthySet][0]
-      if (!fenceNode) {
-        throw new Error('no healthy nodes available to verify server fence watermark')
+    if (options.noFaults) {
+      baseline = {
+        rounds: options.rounds,
+        faultsInjected: 0,
+        metrics: mainPhase.verification.metrics
       }
-      serverFence = await client.readFenceState({ node: fenceNode })
-      if (
-        !serverFence ||
-        !Number.isFinite(serverFence.gen) ||
-        !Number.isFinite(serverFence.watermark)
-      ) {
-        throw new Error(`missing or invalid server fence state on ${fenceNode}`)
-      }
-      if (serverFence.gen < generationRef.value) {
-        throw new Error(
-          `server fence generation ${serverFence.gen} lagged behind generation ${generationRef.value}`
-        )
-      }
-      const snapshot = ledger.snapshot()
-      const maxAckedWm = snapshot.ops.reduce(
-        (acc, item) =>
-          item.state === 'acked' && typeof item.commit_watermark === 'number'
-            ? Math.max(acc, item.commit_watermark)
-            : acc,
-        0
-      )
-      if (serverFence.watermark < maxAckedWm) {
-        throw new Error(
-          `server watermark ${serverFence.watermark} lagged behind max acked commitWatermark ${maxAckedWm}`
+    } else if (baseline) {
+      baseline.comparison = {
+        throughputRatio: ratioOrNull(
+          mainPhase.verification.metrics?.throughput_ops_sec,
+          baseline.metrics?.throughput_ops_sec
+        ),
+        p50Ratio: ratioOrNull(
+          mainPhase.verification.metrics?.latency_ns?.p50,
+          baseline.metrics?.latency_ns?.p50
+        ),
+        p95Ratio: ratioOrNull(
+          mainPhase.verification.metrics?.latency_ns?.p95,
+          baseline.metrics?.latency_ns?.p95
+        ),
+        p99Ratio: ratioOrNull(
+          mainPhase.verification.metrics?.latency_ns?.p99,
+          baseline.metrics?.latency_ns?.p99
         )
       }
     }
 
-    const report = {
-      ledger: ledger.snapshot(),
-      serverFence,
-      consensusSamples,
-      objects: {
-        expected: expectedObjects,
-        observed: observedObjects
-      },
-      processExits,
-      rejoins
-    }
-    const verification = assertClusterRun(report)
     summary = {
       ok: true,
       project: workspace.project,
       nodes: options.nodes,
       rounds: options.rounds,
+      noFaults: options.noFaults,
+      comparisonGroup: options.noFaults
+        ? 'baseline'
+        : options.baselineRounds > 0
+          ? 'faults_with_baseline'
+          : 'faults',
+      faultRounds: options.noFaults ? 0 : options.rounds,
+      baselineRounds: options.noFaults ? options.rounds : options.baselineRounds,
+      baseline,
       scenario: options.scenario,
       workerCoreCnt: options.workerCoreCnt,
       shardCount: options.shardCount,
       haCompact: options.haCompact,
-      executedFaults,
-      serverFence,
-      verification,
+      executedFaults: mainPhase.executedFaults,
+      serverFence: mainPhase.serverFence,
+      verification: mainPhase.verification,
       cleanupDone: true
     }
   } catch (err) {

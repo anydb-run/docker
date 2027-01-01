@@ -217,15 +217,23 @@ describe('docker/chaos/run.js', () => {
     })
 
     expect(parseArgs(['--help']).help).toBe(true)
-    expect(() => parseArgs(['--nodes', '4'])).toThrow(/--nodes must be 3 or 5/)
+    expect(parseArgs(['--nodes', '4']).nodes).toBe(4)
+    expect(parseArgs(['--no-faults']).noFaults).toBe(true)
+    expect(parseArgs(['--baseline-rounds', '12']).baselineRounds).toBe(12)
+    expect(() => parseArgs(['--nodes', '2'])).toThrow(/--nodes must be 3, 4, or 5/)
+    expect(() => parseArgs(['--nodes', '6'])).toThrow(/--nodes must be 3, 4, or 5/)
+    expect(() => parseArgs(['--baseline-rounds', '0'])).toThrow(
+      /--baseline-rounds must be a positive/
+    )
     expect(() => parseArgs(['--rounds', '0'])).toThrow(/--rounds must be a positive/)
     expect(() => parseArgs(['--nodes'])).toThrow(/missing value/)
     expect(() => parseArgs(['--bogus'])).toThrow(/unknown argument/)
     expect(() => parseArgs(['--project', '../bad'])).toThrow(/invalid --project/)
   })
 
-  test('computes compose profiles for 3/5 nodes and ha-compact', () => {
+  test('computes compose profiles for 3/4/5 nodes and ha-compact', () => {
     expect(profileArgsForOptions({ nodes: 3, haCompact: false })).toEqual([])
+    expect(profileArgsForOptions({ nodes: 4, haCompact: false })).toEqual(['--profile', 'five'])
     expect(profileArgsForOptions({ nodes: 5, haCompact: false })).toEqual(['--profile', 'five'])
     expect(profileArgsForOptions({ nodes: 5, haCompact: true })).toEqual([
       '--profile',
@@ -1648,5 +1656,135 @@ describe('docker/chaos/run.js', () => {
       )
     ).rejects.toThrow(/server watermark 0 lagged/)
     expect(existsSync(lagWmRig.getTempDir())).toBe(false)
+  })
+
+  test('runs 4-node topology without starting anydb-5 and injects faults cleanly', async () => {
+    const rig = createMockRig()
+    let inspectedOverride = ''
+    const wrappedFactory = (ctx) => {
+      expect(ctx.workspace.serviceNames).toEqual(['anydb-1', 'anydb-2', 'anydb-3', 'anydb-4'])
+      expect(existsSync(join(ctx.workspace.confDir, 'node4', 'node.nt'))).toBe(true)
+      expect(existsSync(join(ctx.workspace.confDir, 'node5'))).toBe(false)
+      inspectedOverride = readFileSync(ctx.workspace.overridePath, 'utf8')
+      return rig.clientFactory(ctx)
+    }
+
+    const res = await runChaos(
+      { nodes: 4, rounds: 10, seed: 44, project: 'anydb_chaos_4n' },
+      { exec: rig.exec, clientFactory: wrappedFactory }
+    )
+
+    expect(res.ok).toBe(true)
+    expect(res.nodes).toBe(4)
+    expect(inspectedOverride).toContain('anydb-4:')
+    expect(inspectedOverride).not.toContain('anydb-5:')
+    expect(res.executedFaults.map((f) => f.kind)).toEqual([
+      'pause',
+      'kill',
+      'network_disconnect',
+      'compact_restart'
+    ])
+
+    const cmds = rig.calls.map((c) => c.cmd.join(' '))
+    expect(cmds[0]).toContain(
+      '--profile five up -d --wait anydb-1 anydb-2 anydb-3 anydb-4 compact-1'
+    )
+    expect(cmds[0]).not.toContain('anydb-5')
+    expect(cmds.some((c) => c.includes('pause anydb-4'))).toBe(true)
+    expect(cmds[cmds.length - 1]).toContain('down -v --remove-orphans')
+    expect(existsSync(rig.getTempDir())).toBe(false)
+  })
+
+  test('supports --no-faults baseline mode and --baseline-rounds comparison group', async () => {
+    const noFaultRig = createMockRig()
+    const noFaultRes = await runChaos(
+      { nodes: 3, rounds: 8, noFaults: true, seed: 21, project: 'anydb_chaos_nofault' },
+      { exec: noFaultRig.exec, clientFactory: noFaultRig.clientFactory }
+    )
+    expect(noFaultRes.ok).toBe(true)
+    expect(noFaultRes.noFaults).toBe(true)
+    expect(noFaultRes.comparisonGroup).toBe('baseline')
+    expect(noFaultRes.faultRounds).toBe(0)
+    expect(noFaultRes.baselineRounds).toBe(8)
+    expect(noFaultRes.executedFaults).toEqual([])
+    expect(noFaultRes.baseline).not.toBeNull()
+    expect(noFaultRes.baseline.rounds).toBe(8)
+    expect(noFaultRes.baseline.faultsInjected).toBe(0)
+    expect(noFaultRes.baseline.metrics.acked_ops).toBe(8)
+    expect(noFaultRes.serverFence.gen).toBe(1)
+    expect(noFaultRes.serverFence.watermark).toBe(8)
+    const noFaultCmds = noFaultRig.calls.map((c) => c.cmd.join(' '))
+    expect(noFaultCmds.some((c) => c.includes('kill') || c.includes('pause'))).toBe(false)
+
+    const cmpRig = createMockRig()
+    const cmpRes = await runChaos(
+      {
+        nodes: 3,
+        rounds: 10,
+        baselineRounds: 6,
+        seed: 22,
+        project: 'anydb_chaos_cmp'
+      },
+      { exec: cmpRig.exec, clientFactory: cmpRig.clientFactory }
+    )
+    expect(cmpRes.ok).toBe(true)
+    expect(cmpRes.noFaults).toBe(false)
+    expect(cmpRes.comparisonGroup).toBe('faults_with_baseline')
+    expect(cmpRes.faultRounds).toBe(10)
+    expect(cmpRes.baselineRounds).toBe(6)
+    expect(cmpRes.executedFaults).toHaveLength(4)
+    expect(cmpRes.baseline.rounds).toBe(6)
+    expect(cmpRes.baseline.faultsInjected).toBe(0)
+    expect(cmpRes.baseline.metrics.acked_ops).toBe(6)
+    expect(cmpRes.baseline.comparison.throughputRatio).toBeGreaterThan(0)
+    expect(cmpRes.baseline.comparison.p50Ratio).toBeGreaterThan(0)
+    expect(cmpRes.serverFence.watermark).toBeGreaterThanOrEqual(16)
+  })
+
+  test('reports real monotonic non-constant latency percentiles and throughput', async () => {
+    const rig = createMockRig()
+    const delayedFactory = (ctx) => {
+      const base = rig.clientFactory(ctx)
+      let writeIdx = 0
+      return {
+        ...base,
+        async write(args) {
+          writeIdx += 1
+          if (!args.expectFenced) {
+            const delayMs = (writeIdx % 3) + 1
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+          }
+          return base.write(args)
+        }
+      }
+    }
+
+    const res = await runChaos(
+      { nodes: 3, rounds: 12, noFaults: true, seed: 31, project: 'anydb_chaos_latency' },
+      { exec: rig.exec, clientFactory: delayedFactory }
+    )
+
+    const metrics = res.verification.metrics
+    expect(metrics.acked_ops).toBe(12)
+    expect(metrics.throughput_ops_sec).toBeGreaterThan(0)
+    expect(metrics.latency_ns.count).toBe(12)
+    expect(metrics.latency_ns.min).toBeGreaterThanOrEqual(800_000)
+    expect(metrics.latency_ns.max).toBeGreaterThan(metrics.latency_ns.min)
+    expect(metrics.latency_ns.p99).toBeGreaterThanOrEqual(metrics.latency_ns.p95)
+    expect(metrics.latency_ns.p95).toBeGreaterThanOrEqual(metrics.latency_ns.p50)
+    expect(metrics.latency_ns.p50).toBeGreaterThanOrEqual(metrics.latency_ns.min)
+    expect(metrics.latency_ns.p50).not.toBe(50_000)
+  })
+
+  test('Dockerfile.chaos builds anydb_compact from app/Cargo.toml into /src/target', () => {
+    const dockerfile = readFileSync(join(import.meta.dir, 'Dockerfile.chaos'), 'utf8')
+    expect(dockerfile).toContain(
+      '--manifest-path app/Cargo.toml --target-dir /src/target --locked -Z build-std=std,panic_abort --release -p anydb_compact'
+    )
+    expect(dockerfile).toContain(
+      'cp /src/target/"$target"/release/anydb-compactd /out/anydb-compactd'
+    )
+    expect(dockerfile).not.toContain('compact/Cargo.toml')
+    expect(dockerfile).not.toContain('/src/target/compact')
   })
 })
