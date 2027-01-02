@@ -1262,9 +1262,23 @@ export const createContainerProbeClient = ({
             } else {
               const eHex = keyToHex(expected)
               const res = await runSql(
-                `UPDATE ${kvTable} SET v = '${vHex}', gen = ${generation} WHERE k = '${kHex}' AND v = '${eHex}' RETURNING k`
+                `UPDATE ${kvTable} SET v = '${vHex}', gen = ${generation} WHERE k = '${kHex}' AND v = '${eHex}' AND gen <= ${generation} RETURNING k`
               )
               if (res.rows.length === 0) {
+                const rowGenRes = await runSql(
+                  `SELECT gen FROM ${kvTable} WHERE k = '${kHex}' FOR UPDATE`
+                )
+                if (rowGenRes.rows.length > 0) {
+                  const rowGen = parseFiniteFenceNum(rowGenRes.rows[0][0])
+                  if (!Number.isFinite(rowGen)) {
+                    throw new Error(`invalid server row generation on ${node}`)
+                  }
+                  if (rowGen > generation) {
+                    await runSql('ROLLBACK')
+                    inTxn = false
+                    return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
+                  }
+                }
                 await runSql('ROLLBACK')
                 inTxn = false
                 return { ok: false, fenced: false, reason: 'cas_mismatch' }

@@ -2266,6 +2266,21 @@ describe('docker/chaos/run.js', () => {
           kvRows.set(k, { v, gen: g })
           return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
         }
+        if (trimmed.includes('UPDATE chaos_ledger_')) {
+          const m =
+            /SET v = '([^']*)',\s*gen = (\d+) WHERE k = '([^']*)' AND v = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(
+              trimmed
+            )
+          const [, v, genStr, k, e, maxGenStr] = m
+          const g = Number(genStr)
+          const maxGen = maxGenStr !== undefined ? Number(maxGenStr) : null
+          const cur = kvRows.get(k)
+          if (!cur || cur.v !== e || (maxGen !== null && cur.gen > maxGen)) {
+            return { columns: ['k'], rows: [], tag: 'UPDATE 0' }
+          }
+          kvRows.set(k, { v, gen: g })
+          return { columns: ['k'], rows: [[k]], tag: 'UPDATE 1' }
+        }
         if (trimmed.includes('DELETE FROM chaos_ledger_')) {
           const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(trimmed)
           const cur = kvRows.get(m[1])
@@ -2322,6 +2337,20 @@ describe('docker/chaos/run.js', () => {
       seq: 16
     })
     expect(fencedPut).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
+    expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+    expect(fenceRow.watermark).toBe(15)
+
+    const fencedCas = await client.write({
+      node: 'anydb-1',
+      op: 'cas',
+      key: Buffer.from('k-row-guard'),
+      value: Buffer.from('stale-cas'),
+      expected: Buffer.from('newer-val'),
+      hasExpected: true,
+      generation: 2,
+      seq: 16
+    })
+    expect(fencedCas).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
     expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
     expect(fenceRow.watermark).toBe(15)
 
