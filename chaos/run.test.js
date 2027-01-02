@@ -25,6 +25,15 @@ import {
 } from './run.js'
 
 const TEMP_CLEANUP_LI = []
+const makeTestAk2 = (tenantId = 1n, credId = 5n) => {
+  const payload = Buffer.alloc(17)
+  payload[0] = 2
+  payload.writeBigUInt64BE(tenantId, 1)
+  payload.writeBigUInt64BE(credId, 9)
+  const tag = createHash('sha256').update('anydb-s3-ak2-v1').update(payload).digest().subarray(0, 7)
+  return 'AK2' + Buffer.concat([payload, tag]).toString('hex').toUpperCase()
+}
+const TEST_AK2_KEY = makeTestAk2(1n, 5n)
 
 afterEach(() => {
   while (TEMP_CLEANUP_LI.length > 0) {
@@ -293,7 +302,7 @@ describe('docker/chaos/run.js', () => {
       expect(node1ObjNt).toContain('enabled: true')
       expect(node1ObjNt).toContain('nvme_li:')
       expect(node1ObjNt).toContain('path: /var/lib/anydb/nvme-0')
-      expect(node1ObjNt).toContain(`- ${ip1}:9001`)
+      expect(node1ObjNt).not.toContain('obj_peer_li:')
       expect(node1ObjNt).not.toContain('pool_li:')
       expect(node1ObjNt).not.toMatch(/anydb-\d+:/)
 
@@ -779,6 +788,26 @@ describe('docker/chaos/run.js', () => {
           tag: 'SELECT 1'
         }
       }
+      if (sql.startsWith('SELECT anydb.s3_key_new(')) {
+        const m = /s3_key_new\(1::bigint,\s*'([^']*)'\)::text/.exec(sql)
+        expect(m).not.toBeNull()
+        return {
+          columns: ['s3_key_new'],
+          rows: [
+            [
+              JSON.stringify({
+                ok: true,
+                access_key: TEST_AK2_KEY,
+                credential_id: 5,
+                tenant_id: 1,
+                principal_id: 1,
+                created_ms: 1700000000000
+              })
+            ]
+          ],
+          tag: 'SELECT 1'
+        }
+      }
       if (sql.includes('INSERT INTO chaos_ledger_')) {
         const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(sql)
         const [, k, v, gen] = m
@@ -982,6 +1011,15 @@ describe('docker/chaos/run.js', () => {
           c.headers.authorization === 'Bearer adb1.1.7.secret'
       )
     ).toBe(true)
+    expect(
+      fetchCalls.some(
+        (c) =>
+          c.method === 'PUT' &&
+          c.url.includes('/obj-1') &&
+          String(c.headers.authorization ?? '').includes(`Credential=${TEST_AK2_KEY}/`)
+      )
+    ).toBe(true)
+    expect(sqlLog.filter((q) => q.sql.startsWith('SELECT anydb.s3_key_new('))).toHaveLength(1)
 
     const boot1 = await client.nodeBootInfo({ node: 'anydb-1' })
     const bootSame = await client.nodeBootInfo({ node: 'anydb-1' })
@@ -1386,7 +1424,7 @@ describe('docker/chaos/run.js', () => {
         composeBase: ['docker', 'compose', '-p', 'real_probe'],
         env: {},
         adminToken: 'adb1.real.test',
-        s3Dsn: `s3://AK000000000000000100000005AABBCCDD:secret@127.0.0.1:${httpServer.port}`,
+        s3Dsn: `s3://${TEST_AK2_KEY}:secret@127.0.0.1:${httpServer.port}`,
         keyspacePrefix: 'realwire'
       })
 
@@ -1643,6 +1681,24 @@ describe('docker/chaos/run.js', () => {
         if (sql.includes('SELECT gen, watermark FROM chaos_fence_')) {
           return { columns: ['gen', 'watermark'], rows: [fenceRow], tag: 'SELECT 1' }
         }
+        if (sql.startsWith('SELECT anydb.s3_key_new(')) {
+          return {
+            columns: ['s3_key_new'],
+            rows: [
+              [
+                JSON.stringify({
+                  ok: true,
+                  access_key: TEST_AK2_KEY,
+                  credential_id: 5,
+                  tenant_id: 1,
+                  principal_id: 1,
+                  created_ms: 1700000000000
+                })
+              ]
+            ],
+            tag: 'SELECT 1'
+          }
+        }
         return { columns: [], rows: [], tag: 'OK' }
       },
       fetchImpl: async (url, init = {}) => {
@@ -1811,6 +1867,8 @@ describe('docker/chaos/run.js', () => {
         composeBase: ['docker', 'compose', '-p', 's3_optout'],
         env: {},
         s3Port: 9010,
+        s3AccessKey: TEST_AK2_KEY,
+        s3SecretKey: 'optout-secret',
         verifyS3: false
       })
       await optOutClient.putObject({
@@ -1827,6 +1885,8 @@ describe('docker/chaos/run.js', () => {
         composeBase: ['docker', 'compose', '-p', 's3_optout_fn'],
         env: {},
         s3Port: 9010,
+        s3AccessKey: TEST_AK2_KEY,
+        s3SecretKey: 'optout-secret',
         verifyS3Endpoint: false
       })
       await optOutByFn.putObject({
@@ -2390,5 +2450,80 @@ describe('docker/chaos/run.js', () => {
     expect(res.ok).toBe(true)
     expect(res.verification.metrics.ambiguous_ops).toBe(1)
     expect(existsSync(transportRig.getTempDir())).toBe(false)
+  })
+
+  test('container probe client rejects legacy AK1 keys and fails closed on invalid s3_key_new responses', async () => {
+    const anydbHeaders = { 'x-amz-request-id': 'req-0001-0000000000000001' }
+    const s3Fetch = async () => new Response('', { status: 200, headers: anydbHeaders })
+    const ak1Key = 'AK000000000000000100000005AABBCCDD'
+
+    const ak1ExplicitClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'ak1_explicit'],
+      env: {},
+      s3Port: 9010,
+      s3AccessKey: ak1Key,
+      s3SecretKey: 'secret',
+      fetchImpl: s3Fetch
+    })
+    await expect(
+      ak1ExplicitClient.putObject({ node: 'anydb-1', id: 'obj-ak1', payload: Buffer.from('x') })
+    ).rejects.toThrow(/legacy AK1 S3 access key is unsupported/)
+
+    const ak1DsnClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'ak1_dsn'],
+      env: {},
+      s3Dsn: `s3://${ak1Key}:secret@127.0.0.1:39011`,
+      fetchImpl: s3Fetch
+    })
+    await expect(ak1DsnClient.readObject({ node: 'anydb-1', id: 'obj-ak1' })).rejects.toThrow(
+      /legacy AK1 S3 access key is unsupported/
+    )
+
+    for (const [label, rows] of [
+      ['empty response', []],
+      ['invalid JSON', [['not-json']]],
+      ['ok false', [[JSON.stringify({ ok: false, access_key: TEST_AK2_KEY })]]],
+      ['AK1 from SQL', [[JSON.stringify({ ok: true, access_key: ak1Key })]]],
+      ['malformed AK2', [[JSON.stringify({ ok: true, access_key: 'AK2SHORT' })]]]
+    ]) {
+      const badSqlClient = createContainerProbeClient({
+        exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
+        composeBase: ['docker', 'compose', '-p', `bad_sql_${label.replace(/\W+/g, '_')}`],
+        env: {},
+        s3Port: 9010,
+        fetchImpl: s3Fetch,
+        pgQueryImpl: async () => ({ columns: ['s3_key_new'], rows, tag: 'SELECT 1' })
+      })
+      await expect(
+        badSqlClient.putObject({ node: 'anydb-1', id: 'obj-bad', payload: Buffer.from('x') })
+      ).rejects.toThrow()
+    }
+
+    // Secret containing single quotes is safely escaped in SQL.
+    let capturedSql = ''
+    const quoteSecretClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'quote_secret'],
+      env: {},
+      s3Port: 9010,
+      s3SecretKey: "s3'secret",
+      fetchImpl: s3Fetch,
+      pgQueryImpl: async ({ sql }) => {
+        capturedSql = sql
+        return {
+          columns: ['s3_key_new'],
+          rows: [[JSON.stringify({ ok: true, access_key: TEST_AK2_KEY })]],
+          tag: 'SELECT 1'
+        }
+      }
+    })
+    await quoteSecretClient.putObject({
+      node: 'anydb-1',
+      id: 'obj-quote',
+      payload: Buffer.from('ok')
+    })
+    expect(capturedSql).toBe("SELECT anydb.s3_key_new(1::bigint, 's3''secret')::text")
   })
 })

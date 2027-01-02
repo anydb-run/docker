@@ -17,12 +17,7 @@ import {
 import { createClusterTopology, renderNt } from '../../compat/cluster/topology.js'
 import { assertClusterRun } from '../../compat/cluster/verifier.js'
 import { pgConnect } from '../../compat/pg/sqllogictest/wire.js'
-import {
-  encodeRootS3AccessKey,
-  isAnyDbRequestId,
-  signSigV4Headers,
-  verifyS3Endpoint
-} from '../../compat/s3/config.js'
+import { isAnyDbRequestId, signSigV4Headers, verifyS3Endpoint } from '../../compat/s3/config.js'
 
 const CHAOS_DIR = dirname(fileURLToPath(import.meta.url))
 export const COMPOSE_PATH = resolve(CHAOS_DIR, 'compose.yaml')
@@ -262,8 +257,7 @@ const buildContainerNodeConfig = (nodeId, cluster) => {
   }
   const objNt = {
     enabled: true,
-    nvme_li: [{ path: '/var/lib/anydb/nvme-0' }],
-    obj_peer_li: cluster.objPeerLi
+    nvme_li: [{ path: '/var/lib/anydb/nvme-0' }]
   }
   const compactNt = {
     enabled: false,
@@ -566,7 +560,27 @@ export const pgQuery = async ({
   }
 }
 
-const parseS3Target = (raw, { defaultAccessKey, defaultSecretKey, defaultRegion }) => {
+const AK1_ACCESS_KEY_RE = /^AK[0-9A-Fa-f]{32}$/i
+const AK2_ACCESS_KEY_RE = /^AK2[0-9A-Fa-f]{48}$/
+
+const assertValidS3AccessKey = (accessKey, { requireAk2 = true } = {}) => {
+  if (typeof accessKey !== 'string' || !accessKey) {
+    throw new Error('S3 target requires a non-empty accessKey')
+  }
+  if (AK1_ACCESS_KEY_RE.test(accessKey)) {
+    throw new Error(
+      `legacy AK1 S3 access key is unsupported; expected AK2<48hex> (got ${JSON.stringify(accessKey)})`
+    )
+  }
+  if (requireAk2 && !AK2_ACCESS_KEY_RE.test(accessKey)) {
+    throw new Error(
+      `invalid S3 access key format; expected AK2<48hex> (got ${JSON.stringify(accessKey)})`
+    )
+  }
+  return accessKey
+}
+
+const parseS3Endpoint = (raw, defaultRegion) => {
   const parsed = new URL(String(raw))
   let endpoint = ''
   if (parsed.protocol === 's3:') {
@@ -579,15 +593,12 @@ const parseS3Target = (raw, { defaultAccessKey, defaultSecretKey, defaultRegion 
   } else {
     throw new Error(`unsupported S3 URI scheme ${JSON.stringify(parsed.protocol)}`)
   }
-  const accessKey = parsed.username ? decodeURIComponent(parsed.username) : defaultAccessKey
-  const secretKey = parsed.password ? decodeURIComponent(parsed.password) : defaultSecretKey
-  if (!accessKey || secretKey === undefined || secretKey === null) {
-    throw new Error('S3 target requires valid accessKey and secretKey')
-  }
+  const urlAccessKey = parsed.username ? decodeURIComponent(parsed.username) : null
+  const urlSecretKey = parsed.password ? decodeURIComponent(parsed.password) : null
   return {
     endpoint: endpoint.replace(/\/+$/, ''),
-    accessKey,
-    secretKey,
+    urlAccessKey,
+    urlSecretKey,
     region: defaultRegion
   }
 }
@@ -708,6 +719,8 @@ export const createContainerProbeClient = ({
   let schemaReady = false
   let lastPgNode = null
   let cachedAdminToken = adminToken
+  let cachedS3Cred = null
+  let mintS3CredPromise = null
 
   const resolveMappedEndpoint = async (svc, containerPort) => {
     const portRes = await exec([...composeBase, 'port', svc, String(containerPort)], { env })
@@ -911,30 +924,95 @@ export const createContainerProbeClient = ({
     return resp.json()
   }
 
-  const resolveS3Target = async (node) => {
-    const defaultAccessKey = s3AccessKey ?? encodeRootS3AccessKey(1n, 5)
-    const defaultSecretKey = s3SecretKey ?? pgPassword
+  const mintS3Credential = async (node) => {
+    if (cachedS3Cred) return cachedS3Cred
+    if (mintS3CredPromise) return mintS3CredPromise
+    mintS3CredPromise = (async () => {
+      const secretKey = s3SecretKey ?? pgPassword
+      if (typeof secretKey !== 'string' || !secretKey || secretKey.includes('\0')) {
+        throw new Error('S3 AK2 credential provisioning requires a valid non-empty secret key')
+      }
+      const escapedSecret = secretKey.replaceAll("'", "''")
+      const res = await execSql(
+        node,
+        `SELECT anydb.s3_key_new(1::bigint, '${escapedSecret}')::text`
+      )
+      const raw = res.rows?.[0]?.[0]?.trim()
+      if (!raw) {
+        throw new Error(
+          `failed to provision S3 AK2 credential on ${node}: empty s3_key_new response`
+        )
+      }
+      let parsed
+      try {
+        parsed = JSON.parse(raw)
+      } catch (err) {
+        throw new Error(
+          `failed to provision S3 AK2 credential on ${node}: invalid JSON (${err?.message || err})`
+        )
+      }
+      if (parsed?.ok !== true) {
+        throw new Error(
+          `failed to provision S3 AK2 credential on ${node}: unexpected s3_key_new response ${raw}`
+        )
+      }
+      const accessKey = assertValidS3AccessKey(parsed.access_key, { requireAk2: true })
+      cachedS3Cred = { accessKey, secretKey }
+      return cachedS3Cred
+    })()
+    try {
+      return await mintS3CredPromise
+    } finally {
+      mintS3CredPromise = null
+    }
+  }
+
+  const resolveS3Endpoint = async (node) => {
     const perNodeRaw =
       typeof s3Endpoints === 'function' ? await s3Endpoints(node) : s3Endpoints?.[node]
     const explicitRaw = perNodeRaw ?? s3Dsn ?? s3Endpoint
     if (explicitRaw) {
-      return parseS3Target(explicitRaw, {
-        defaultAccessKey,
-        defaultSecretKey,
-        defaultRegion: s3Region
-      })
+      return parseS3Endpoint(explicitRaw, s3Region)
     }
     if (Number.isInteger(s3Port) && s3Port > 0) {
       const hostPort = await resolveMappedEndpoint(node, s3Port)
-      return parseS3Target(`http://${hostPort}`, {
-        defaultAccessKey,
-        defaultSecretKey,
-        defaultRegion: s3Region
-      })
+      return parseS3Endpoint(`http://${hostPort}`, s3Region)
     }
     throw new Error(
       `missing S3 endpoint/DSN for ${node}; configure --s3-dsn / ANYDB_S3_DSN or s3Port (refusing PG table fallback)`
     )
+  }
+
+  const resolveS3Target = async (node) => {
+    const resolved = await resolveS3Endpoint(node)
+    await ensureS3Verified(node, resolved)
+    const explicitAccessKey = resolved.urlAccessKey ?? s3AccessKey
+    const explicitSecretKey = resolved.urlSecretKey ?? s3SecretKey ?? pgPassword
+    if (explicitAccessKey !== null && explicitAccessKey !== undefined) {
+      const accessKey = assertValidS3AccessKey(explicitAccessKey, {
+        requireAk2: Boolean(effectiveVerifyS3)
+      })
+      if (
+        explicitSecretKey === undefined ||
+        explicitSecretKey === null ||
+        explicitSecretKey === ''
+      ) {
+        throw new Error('S3 target requires valid accessKey and secretKey')
+      }
+      return {
+        endpoint: resolved.endpoint,
+        accessKey,
+        secretKey: explicitSecretKey,
+        region: resolved.region
+      }
+    }
+    const provisioned = await mintS3Credential(node)
+    return {
+      endpoint: resolved.endpoint,
+      accessKey: provisioned.accessKey,
+      secretKey: provisioned.secretKey,
+      region: resolved.region
+    }
   }
 
   const ensureS3Verified = async (node, target) => {
@@ -1276,7 +1354,6 @@ export const createContainerProbeClient = ({
     },
     async putObject({ node, id, payload }) {
       const target = await resolveS3Target(node)
-      await ensureS3Verified(node, target)
       await ensureS3Bucket(target)
       const body = payload instanceof Uint8Array ? payload : Buffer.from(payload)
       const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
@@ -1300,7 +1377,6 @@ export const createContainerProbeClient = ({
     },
     async readObject({ node, id }) {
       const target = await resolveS3Target(node)
-      await ensureS3Verified(node, target)
       const url = `${target.endpoint}/${encodeURIComponent(resolvedBucket)}/${encodeURIComponent(id)}`
       const headers = signSigV4Headers({
         method: 'GET',

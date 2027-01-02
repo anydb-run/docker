@@ -12,7 +12,8 @@ services:
       - "127.0.0.1:${ANYDB_S3_PORT:-9000}:9000"
       - "127.0.0.1:${ANYDB_ADMIN_PORT:-9187}:9187"
     environment:
-      ANYDB_POSTGRESQL_PASSWORD: ${ANYDB_POSTGRESQL_PASSWORD:?set ANYDB_POSTGRESQL_PASSWORD}
+      ANYDB_INIT_USER: ${ANYDB_INIT_USER:-anydb}
+      ANYDB_INIT_PASSWORD: ${ANYDB_INIT_PASSWORD:?set ANYDB_INIT_PASSWORD}
     volumes:
       - ../anydb/s3.nt:/etc/anydb/s3.nt:ro
       - type: bind

@@ -14,7 +14,8 @@ if (service_li.some((service) => !['pg', 'anydb'].includes(service)))
 const dir = mkdtempSync(join(tmpdir(), 'anydb-')),
   env = {
     POSTGRES_PASSWORD: crypto.randomUUID(),
-    ANYDB_POSTGRESQL_PASSWORD: crypto.randomUUID(),
+    ANYDB_INIT_USER: 'anydb',
+    ANYDB_INIT_PASSWORD: crypto.randomUUID(),
     DEV_ANYDB_DATA: dir,
     STORAGE_USER: process.getuid() + ':' + process.getgid(),
     PG_PORT: '0',
@@ -52,7 +53,7 @@ const dir = mkdtempSync(join(tmpdir(), 'anydb-')),
       ...base, 'exec', '-T', '-e', 'PGPASSWORD', 'anydb', '/usr/local/bin/anydb',
       '--host', '127.0.0.1', '--port', '5432', '--no-tls', '--user', 'anydb',
       '--database', 'anydb', '--format', 'csv', 'shell', '-c', sql
-    ], { env: { ...env, PGPASSWORD: env.ANYDB_POSTGRESQL_PASSWORD } })
+    ], { env: { ...env, PGPASSWORD: env.ANYDB_INIT_PASSWORD } })
     assert.equal(code, 0, stderr)
     return stdout
   },
