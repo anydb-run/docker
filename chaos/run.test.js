@@ -809,10 +809,27 @@ describe('docker/chaos/run.js', () => {
         const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(sql)
         const cur = kvRows.get(m[1])
         if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
-          return { columns: [], rows: [], tag: 'DELETE 0' }
+          return {
+            columns: sql.includes('RETURNING k') ? ['k'] : [],
+            rows: [],
+            tag: 'DELETE 0'
+          }
         }
-        kvRows.delete(m[1])
-        return { columns: [], rows: [], tag: 'DELETE 1' }
+        const existed = kvRows.delete(m[1])
+        return {
+          columns: sql.includes('RETURNING k') ? ['k'] : [],
+          rows: existed && sql.includes('RETURNING k') ? [[m[1]]] : [],
+          tag: existed ? 'DELETE 1' : 'DELETE 0'
+        }
+      }
+      if (sql.includes('SELECT gen FROM chaos_ledger_')) {
+        const m = /WHERE k = '([^']*)'/.exec(sql)
+        const cur = kvRows.get(m[1])
+        return {
+          columns: ['gen'],
+          rows: cur ? [[String(cur.gen)]] : [],
+          tag: cur ? 'SELECT 1' : 'SELECT 0'
+        }
       }
       if (sql.includes('SELECT v FROM chaos_ledger_')) {
         const m = /WHERE k = '([^']*)'/.exec(sql)
@@ -1250,20 +1267,34 @@ describe('docker/chaos/run.js', () => {
               const cur = kvRows.get(m[1])
               if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
                 sock.write(
-                  Buffer.concat([
-                    encodeBe('C', Buffer.from('DELETE 0\0', 'utf8')),
-                    encodeBe('Z', Buffer.from('I', 'utf8'))
-                  ])
+                  sql.includes('RETURNING k')
+                    ? encodeRows(['k'], [], 'DELETE 0')
+                    : Buffer.concat([
+                        encodeBe('C', Buffer.from('DELETE 0\0', 'utf8')),
+                        encodeBe('Z', Buffer.from('I', 'utf8'))
+                      ])
                 )
               } else {
                 const existed = kvRows.delete(m[1])
-                sock.write(
-                  Buffer.concat([
-                    encodeBe('C', Buffer.from(`${existed ? 'DELETE 1' : 'DELETE 0'}\0`, 'utf8')),
-                    encodeBe('Z', Buffer.from('I', 'utf8'))
-                  ])
-                )
+                if (sql.includes('RETURNING k')) {
+                  sock.write(
+                    encodeRows(['k'], existed ? [[m[1]]] : [], existed ? 'DELETE 1' : 'DELETE 0')
+                  )
+                } else {
+                  sock.write(
+                    Buffer.concat([
+                      encodeBe('C', Buffer.from(`${existed ? 'DELETE 1' : 'DELETE 0'}\0`, 'utf8')),
+                      encodeBe('Z', Buffer.from('I', 'utf8'))
+                    ])
+                  )
+                }
               }
+            } else if (sql.includes('SELECT gen FROM chaos_ledger_')) {
+              const m = /WHERE k = '([^']*)'/.exec(sql)
+              const cur = kvRows.get(m[1])
+              sock.write(
+                encodeRows(['gen'], cur ? [[String(cur.gen)]] : [], cur ? 'SELECT 1' : 'SELECT 0')
+              )
             } else if (sql.includes('SELECT v FROM chaos_ledger_')) {
               const m = /WHERE k = '([^']*)'/.exec(sql)
               const hit = kvRows.get(m[1])
@@ -2136,6 +2167,7 @@ describe('docker/chaos/run.js', () => {
   test('container probe client enforces server ackPosition and row-level gen guard on put/delete', async () => {
     const kvRows = new Map()
     const fenceRow = { gen: 2, watermark: 14 }
+    let invalidRowGenOverride = null
     const client = createContainerProbeClient({
       exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
       composeBase: ['docker', 'compose', '-p', 'row_guard_probe'],
@@ -2178,10 +2210,26 @@ describe('docker/chaos/run.js', () => {
           const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(trimmed)
           const cur = kvRows.get(m[1])
           if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
-            return { columns: [], rows: [], tag: 'DELETE 0' }
+            return { columns: ['k'], rows: [], tag: 'DELETE 0' }
           }
-          kvRows.delete(m[1])
-          return { columns: [], rows: [], tag: 'DELETE 1' }
+          const existed = kvRows.delete(m[1])
+          return {
+            columns: ['k'],
+            rows: existed ? [[m[1]]] : [],
+            tag: existed ? 'DELETE 1' : 'DELETE 0'
+          }
+        }
+        if (trimmed.includes('SELECT gen FROM chaos_ledger_')) {
+          const m = /WHERE k = '([^']*)'/.exec(trimmed)
+          if (invalidRowGenOverride !== null) {
+            return { columns: ['gen'], rows: [[invalidRowGenOverride]], tag: 'SELECT 1' }
+          }
+          const cur = kvRows.get(m[1])
+          return {
+            columns: ['gen'],
+            rows: cur ? [[String(cur.gen)]] : [],
+            tag: cur ? 'SELECT 1' : 'SELECT 0'
+          }
         }
         throw new Error(`unhandled SQL: ${trimmed}`)
       }
@@ -2215,19 +2263,46 @@ describe('docker/chaos/run.js', () => {
     })
     expect(fencedPut).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
     expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+    expect(fenceRow.watermark).toBe(15)
 
-    await client.write({
+    const fencedDel = await client.write({
       node: 'anydb-1',
       op: 'delete',
       key: Buffer.from('k-row-guard'),
       generation: 2,
       seq: 17
     })
+    expect(fencedDel).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
     expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+    expect(fenceRow.watermark).toBe(15)
+
+    // Delete on an absent key advances watermark normally without false fencing.
+    const absentDel = await client.write({
+      node: 'anydb-1',
+      op: 'delete',
+      key: Buffer.from('k-absent'),
+      generation: 2,
+      seq: 18
+    })
+    expect(absentDel).toEqual({ ok: true, generation: 2, commitWatermark: 18, ackPosition: 18 })
+    expect(fenceRow.watermark).toBe(18)
+
+    // Invalid row gen returned during delete check must fail closed.
+    invalidRowGenOverride = '   '
+    await expect(
+      client.write({
+        node: 'anydb-1',
+        op: 'delete',
+        key: Buffer.from('k-row-guard'),
+        generation: 2,
+        seq: 19
+      })
+    ).rejects.toThrow(/invalid server row generation on anydb-1/)
+    invalidRowGenOverride = null
   })
 
-  test('runChaos fails closed when client.write omits server commitWatermark or ackPosition', async () => {
-    for (const missingField of ['commitWatermark', 'ackPosition']) {
+  test('runChaos fails closed when client.write omits server generation, commitWatermark, or ackPosition', async () => {
+    for (const missingField of ['generation', 'commitWatermark', 'ackPosition']) {
       const rig = createMockRig()
       const factory = (ctx) => {
         const base = rig.clientFactory(ctx)
@@ -2258,5 +2333,62 @@ describe('docker/chaos/run.js', () => {
       ).rejects.toThrow(`client.write ack missing finite ${missingField}`)
       expect(existsSync(rig.getTempDir())).toBe(false)
     }
+  })
+
+  test('runWorkloadPhase only classifies isTransportError as ambiguous and rethrows PG/contract errors directly', async () => {
+    const contractRig = createMockRig()
+    const contractFactory = (ctx) => {
+      const base = contractRig.clientFactory(ctx)
+      return {
+        ...base,
+        async write() {
+          throw new Error('pg error [42000] missing server fence row on anydb-1')
+        }
+      }
+    }
+    await expect(
+      runChaos(
+        {
+          nodes: 3,
+          rounds: 3,
+          noFaults: true,
+          seed: 43,
+          project: 'anydb_chaos_contract_throw'
+        },
+        { exec: contractRig.exec, clientFactory: contractFactory }
+      )
+    ).rejects.toThrow('pg error [42000] missing server fence row on anydb-1')
+    expect(existsSync(contractRig.getTempDir())).toBe(false)
+
+    const transportRig = createMockRig()
+    let injectedTransportErr = false
+    const transportFactory = (ctx) => {
+      const base = transportRig.clientFactory(ctx)
+      return {
+        ...base,
+        async write(args) {
+          if (!injectedTransportErr) {
+            injectedTransportErr = true
+            const err = new Error('socket closed mid-write')
+            err.isTransportError = true
+            throw err
+          }
+          return base.write(args)
+        }
+      }
+    }
+    const res = await runChaos(
+      {
+        nodes: 3,
+        rounds: 4,
+        noFaults: true,
+        seed: 47,
+        project: 'anydb_chaos_transport_ambiguous'
+      },
+      { exec: transportRig.exec, clientFactory: transportFactory }
+    )
+    expect(res.ok).toBe(true)
+    expect(res.verification.metrics.ambiguous_ops).toBe(1)
+    expect(existsSync(transportRig.getTempDir())).toBe(false)
   })
 })

@@ -1152,7 +1152,25 @@ export const createContainerProbeClient = ({
           }
 
           if (op === 'delete') {
-            await runSql(`DELETE FROM ${kvTable} WHERE k = '${kHex}' AND gen <= ${generation}`)
+            const delRes = await runSql(
+              `DELETE FROM ${kvTable} WHERE k = '${kHex}' AND gen <= ${generation} RETURNING k`
+            )
+            if (delRes.rows.length === 0) {
+              const rowGenRes = await runSql(
+                `SELECT gen FROM ${kvTable} WHERE k = '${kHex}' FOR UPDATE`
+              )
+              if (rowGenRes.rows.length > 0) {
+                const rowGen = parseFiniteFenceNum(rowGenRes.rows[0][0])
+                if (!Number.isFinite(rowGen)) {
+                  throw new Error(`invalid server row generation on ${node}`)
+                }
+                if (rowGen > generation) {
+                  await runSql('ROLLBACK')
+                  inTxn = false
+                  return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
+                }
+              }
+            }
           } else if (op === 'cas') {
             if (!hasExpected || expected === null || expected === undefined) {
               const res = await runSql(
@@ -1398,8 +1416,11 @@ const createMonotonicClock = () => {
 const ratioOrNull = (num, den) =>
   typeof num === 'number' && typeof den === 'number' && den > 0 ? num / den : null
 
-// Validates server-returned commitWatermark and ackPosition on successful writes.
-const resolveServerWriteAck = (ack, defaultGeneration) => {
+// Validates server-returned generation, commitWatermark, and ackPosition on successful writes.
+const resolveServerWriteAck = (ack) => {
+  if (typeof ack?.generation !== 'number' || !Number.isFinite(ack.generation)) {
+    throw new Error('client.write ack missing finite generation')
+  }
   if (typeof ack?.commitWatermark !== 'number' || !Number.isFinite(ack.commitWatermark)) {
     throw new Error('client.write ack missing finite commitWatermark')
   }
@@ -1407,10 +1428,7 @@ const resolveServerWriteAck = (ack, defaultGeneration) => {
     throw new Error('client.write ack missing finite ackPosition')
   }
   return {
-    generation:
-      typeof ack.generation === 'number' && Number.isFinite(ack.generation)
-        ? ack.generation
-        : defaultGeneration,
+    generation: ack.generation,
     commitWatermark: ack.commitWatermark,
     ackPosition: ack.ackPosition
   }
@@ -1544,7 +1562,7 @@ const runFaultEvent = async ({
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
-      const resolvedAck = resolveServerWriteAck(fencedResp, staleGen)
+      const resolvedAck = resolveServerWriteAck(fencedResp)
       ledger.commitAck(fencedSeq, {
         ...resolvedAck,
         finishedAtNs: fencedFinishedAtNs
@@ -1620,7 +1638,7 @@ const runFaultEvent = async ({
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
-      const resolvedAck = resolveServerWriteAck(fencedResp, staleGen)
+      const resolvedAck = resolveServerWriteAck(fencedResp)
       ledger.commitAck(fencedSeq, {
         ...resolvedAck,
         finishedAtNs: fencedFinishedAtNs
@@ -1784,19 +1802,34 @@ const runWorkloadPhase = async ({
       startedAtNs
     })
 
-    const writeRes = await client.write({
-      node: targetNode,
-      op,
-      key,
-      value: payload,
-      expected: currentVal,
-      hasExpected,
-      generation: generationRef.value,
-      seq
-    })
+    let writeRes = null
+    let transportErr = null
+    try {
+      writeRes = await client.write({
+        node: targetNode,
+        op,
+        key,
+        value: payload,
+        expected: currentVal,
+        hasExpected,
+        generation: generationRef.value,
+        seq
+      })
+    } catch (err) {
+      if (err?.isTransportError === true) {
+        transportErr = err
+      } else {
+        throw err
+      }
+    }
     const finishedAtNs = nowNs()
-    if (writeRes.ok) {
-      const resolvedAck = resolveServerWriteAck(writeRes, generationRef.value)
+    if (transportErr) {
+      ledger.recordAmbiguous(seq, {
+        reason: transportErr?.message ?? 'transport_error',
+        finishedAtNs
+      })
+    } else if (writeRes.ok) {
+      const resolvedAck = resolveServerWriteAck(writeRes)
       ledger.commitAck(seq, {
         ...resolvedAck,
         finishedAtNs
