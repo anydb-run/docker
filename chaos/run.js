@@ -749,15 +749,23 @@ export const createContainerProbeClient = ({
     }
     const hostPort = await resolveMappedEndpoint(node, 5432)
     const { host, port } = splitHostPort(hostPort)
-    const client = await pgConnectImpl({
-      host,
-      port,
-      user: 'anydb@root',
-      database: 'postgres',
-      password: pgPassword,
-      raw_rows: true,
-      timeout_ms: 15_000
-    })
+    let client
+    try {
+      client = await pgConnectImpl({
+        host,
+        port,
+        user: 'anydb@root',
+        database: 'postgres',
+        password: pgPassword,
+        raw_rows: true,
+        timeout_ms: 15_000
+      })
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.isTransportError = true
+      }
+      throw err
+    }
     entry.active.add(client)
     return { client, fromPool: false }
   }
@@ -1250,39 +1258,32 @@ export const createContainerProbeClient = ({
               }
             }
           } else if (op === 'cas') {
-            if (!hasExpected || expected === null || expected === undefined) {
-              const res = await runSql(
-                `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ON CONFLICT (k) DO NOTHING RETURNING k`
+            const casRes =
+              !hasExpected || expected === null || expected === undefined
+                ? await runSql(
+                    `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ON CONFLICT (k) DO NOTHING RETURNING k`
+                  )
+                : await runSql(
+                    `UPDATE ${kvTable} SET v = '${vHex}', gen = ${generation} WHERE k = '${kHex}' AND v = '${keyToHex(expected)}' AND gen <= ${generation} RETURNING k`
+                  )
+            if (casRes.rows.length === 0) {
+              const rowGenRes = await runSql(
+                `SELECT gen FROM ${kvTable} WHERE k = '${kHex}' FOR UPDATE`
               )
-              if (res.rows.length === 0) {
-                await runSql('ROLLBACK')
-                inTxn = false
-                return { ok: false, fenced: false, reason: 'cas_mismatch' }
-              }
-            } else {
-              const eHex = keyToHex(expected)
-              const res = await runSql(
-                `UPDATE ${kvTable} SET v = '${vHex}', gen = ${generation} WHERE k = '${kHex}' AND v = '${eHex}' AND gen <= ${generation} RETURNING k`
-              )
-              if (res.rows.length === 0) {
-                const rowGenRes = await runSql(
-                  `SELECT gen FROM ${kvTable} WHERE k = '${kHex}' FOR UPDATE`
-                )
-                if (rowGenRes.rows.length > 0) {
-                  const rowGen = parseFiniteFenceNum(rowGenRes.rows[0][0])
-                  if (!Number.isFinite(rowGen)) {
-                    throw new Error(`invalid server row generation on ${node}`)
-                  }
-                  if (rowGen > generation) {
-                    await runSql('ROLLBACK')
-                    inTxn = false
-                    return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
-                  }
+              if (rowGenRes.rows.length > 0) {
+                const rowGen = parseFiniteFenceNum(rowGenRes.rows[0][0])
+                if (!Number.isFinite(rowGen)) {
+                  throw new Error(`invalid server row generation on ${node}`)
                 }
-                await runSql('ROLLBACK')
-                inTxn = false
-                return { ok: false, fenced: false, reason: 'cas_mismatch' }
+                if (rowGen > generation) {
+                  await runSql('ROLLBACK')
+                  inTxn = false
+                  return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
+                }
               }
+              await runSql('ROLLBACK')
+              inTxn = false
+              return { ok: false, fenced: false, reason: 'cas_mismatch' }
             }
           } else {
             const putRes = await runSql(

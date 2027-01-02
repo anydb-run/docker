@@ -2260,6 +2260,13 @@ describe('docker/chaos/run.js', () => {
           const [, k, v, genStr] = m
           const g = Number(genStr)
           const cur = kvRows.get(k)
+          if (trimmed.includes('ON CONFLICT (k) DO NOTHING')) {
+            if (cur) {
+              return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
+            }
+            kvRows.set(k, { v, gen: g })
+            return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
+          }
           if (cur && cur.gen > g) {
             return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
           }
@@ -2353,6 +2360,40 @@ describe('docker/chaos/run.js', () => {
     expect(fencedCas).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
     expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
     expect(fenceRow.watermark).toBe(15)
+
+    const fencedCasAbsentExpected = await client.write({
+      node: 'anydb-1',
+      op: 'cas',
+      key: Buffer.from('k-row-guard'),
+      value: Buffer.from('stale-cas-absent'),
+      expected: null,
+      hasExpected: false,
+      generation: 2,
+      seq: 16
+    })
+    expect(fencedCasAbsentExpected).toEqual({
+      ok: false,
+      fenced: true,
+      reason: 'fenced_stale_generation'
+    })
+    expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+    expect(fenceRow.watermark).toBe(15)
+
+    kvRows.set(keyToHex(Buffer.from('k-same-gen')), {
+      v: keyToHex(Buffer.from('existing')),
+      gen: 2
+    })
+    const casMismatchAbsentExpected = await client.write({
+      node: 'anydb-1',
+      op: 'cas',
+      key: Buffer.from('k-same-gen'),
+      value: Buffer.from('should-not-insert'),
+      expected: null,
+      hasExpected: false,
+      generation: 2,
+      seq: 16
+    })
+    expect(casMismatchAbsentExpected).toEqual({ ok: false, fenced: false, reason: 'cas_mismatch' })
 
     const fencedDel = await client.write({
       node: 'anydb-1',
@@ -2554,5 +2595,30 @@ describe('docker/chaos/run.js', () => {
       payload: Buffer.from('ok')
     })
     expect(capturedSql).toBe("SELECT anydb.s3_key_new(1::bigint, 's3''secret')::text")
+  })
+
+  test('container probe client marks pgConnect connection failures as isTransportError', async () => {
+    const client = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'connect_err_probe'],
+      env: {},
+      pgConnectImpl: async () => {
+        throw new Error('connect ECONNREFUSED 127.0.0.1:35431')
+      }
+    })
+    await expect(
+      client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k-conn-err'),
+        value: Buffer.from('v'),
+        generation: 1,
+        seq: 1
+      })
+    ).rejects.toMatchObject({
+      message: 'connect ECONNREFUSED 127.0.0.1:35431',
+      isTransportError: true
+    })
+    await client.close()
   })
 })
