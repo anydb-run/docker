@@ -91,7 +91,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--baseline-rounds' || arg.startsWith('--baseline-rounds=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--baseline-rounds')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(`--baseline-rounds must be a positive integer, got ${JSON.stringify(raw)}`)
       }
@@ -99,7 +99,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--nodes' || arg.startsWith('--nodes=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--nodes')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 3 || parsed > 5) {
         throw new Error(`--nodes must be 3, 4, or 5, got ${JSON.stringify(raw)}`)
       }
@@ -107,7 +107,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--rounds' || arg.startsWith('--rounds=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--rounds')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(`--rounds must be a positive integer, got ${JSON.stringify(raw)}`)
       }
@@ -115,7 +115,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--seed' || arg.startsWith('--seed=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--seed')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 0) {
         throw new Error(`--seed must be a non-negative integer, got ${JSON.stringify(raw)}`)
       }
@@ -130,7 +130,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--worker-cores' || arg.startsWith('--worker-cores=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--worker-cores')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(`--worker-cores must be a positive integer, got ${JSON.stringify(raw)}`)
       }
@@ -138,7 +138,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--shards' || arg.startsWith('--shards=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--shards')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 1) {
         throw new Error(`--shards must be a positive integer, got ${JSON.stringify(raw)}`)
       }
@@ -160,7 +160,7 @@ export const parseArgs = (argv = process.argv.slice(2)) => {
     } else if (arg === '--s3-port' || arg.startsWith('--s3-port=')) {
       const [raw, nextIdx] = takeFlagValue(argv, idx, '--s3-port')
       idx = nextIdx
-      const parsed = Number(raw)
+      const parsed = raw.trim() === '' ? NaN : Number(raw)
       if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
         throw new Error(`--s3-port must be 1..65535, got ${JSON.stringify(raw)}`)
       }
@@ -258,7 +258,7 @@ const buildContainerNodeConfig = (nodeId, cluster) => {
   }
   const s3Nt = {
     enabled: true,
-    plain_listen: `0.0.0.0:${cluster.s3Port ?? 9010}`
+    plain_listen: `0.0.0.0:${cluster.s3Port}`
   }
   const objNt = {
     enabled: true,
@@ -314,7 +314,15 @@ const buildContainerCompactorConfig = (nodeId, compactorIp, cluster) => {
   }
 }
 
-const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir, netSpec, serviceIps }) => {
+const buildComposeOverrideYaml = ({
+  project,
+  nodes,
+  haCompact,
+  confDir,
+  netSpec,
+  serviceIps,
+  s3Port = 9010
+}) => {
   const svcLines = []
   const appendService = (svc, role) => {
     const envLines = [
@@ -322,11 +330,15 @@ const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir, netSpec,
       `      CHAOS_PROJECT: "${project}"`,
       `      CHAOS_CONF_DIR: "${confDir}"`
     ]
+    const portLines = []
     if (role === 'anydbd') {
       envLines.push(
         '      ANYDB_INIT_USER: "anydb"',
         '      ANYDB_INIT_PASSWORD: "${CHAOS_PG_PASSWORD:-chaos-test-pw}"'
       )
+      if (s3Port !== 9010) {
+        portLines.push('    ports:', `      - '127.0.0.1::${s3Port}'`)
+      }
     }
     svcLines.push(
       `  ${svc}:`,
@@ -334,6 +346,7 @@ const buildComposeOverrideYaml = ({ project, nodes, haCompact, confDir, netSpec,
       `      anydb.chaos.project: "${project}"`,
       `      anydb.chaos.role: "${role}"`,
       ...envLines,
+      ...portLines,
       '    networks:',
       '      chaos-net:',
       `        ipv4_address: ${serviceIps[svc]}`
@@ -449,7 +462,8 @@ export const createChaosWorkspace = ({
       haCompact,
       confDir,
       netSpec,
-      serviceIps
+      serviceIps,
+      s3Port
     }),
     'utf8'
   )
@@ -583,10 +597,13 @@ const ADMIN_TOKEN_ENGINE_MASK = 65n
 const ADMIN_TOKEN_CAP_MASK = 4611686018427387904n
 
 const parseFiniteFenceNum = (raw) => {
-  if (raw === undefined || raw === null) return NaN
-  if (typeof raw === 'string' && raw.trim() === '') return NaN
-  const n = Number(raw)
-  return Number.isFinite(n) ? n : NaN
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return NaN
+    const n = Number(raw)
+    return Number.isFinite(n) ? n : NaN
+  }
+  return NaN
 }
 
 const parseExpectedNodeId = (node) => {
@@ -601,7 +618,7 @@ export const assertWitnessStatus = (st, node = null) => {
   if (!st || typeof st !== 'object' || Array.isArray(st)) {
     throw new Error(`invalid witness status from ${node}: ${JSON.stringify(st)}`)
   }
-  if (typeof st.self_id !== 'number' || !Number.isInteger(st.self_id) || st.self_id < 1) {
+  if (!Number.isInteger(st.self_id) || st.self_id < 1) {
     throw new Error(`invalid witness status from ${node}: missing numeric self_id`)
   }
   const expectedId = parseExpectedNodeId(node)
@@ -621,13 +638,13 @@ export const assertWitnessStatus = (st, node = null) => {
   if (
     !Array.isArray(st.member_li) ||
     st.member_li.length === 0 ||
-    st.member_li.some((id) => typeof id !== 'number' || !Number.isInteger(id) || id < 1)
+    st.member_li.some((id) => !Number.isInteger(id) || id < 1)
   ) {
     throw new Error(`invalid witness status from ${node}: missing non-empty member_li`)
   }
   if (
     !Array.isArray(st.comm_peer_li) ||
-    st.comm_peer_li.some((id) => typeof id !== 'number' || !Number.isInteger(id) || id < 1)
+    st.comm_peer_li.some((id) => !Number.isInteger(id) || id < 1)
   ) {
     throw new Error(`invalid witness status from ${node}: missing comm_peer_li`)
   }
@@ -636,9 +653,7 @@ export const assertWitnessStatus = (st, node = null) => {
   }
   if (
     st.committed_slot !== null &&
-    (typeof st.committed_slot !== 'number' ||
-      !Number.isInteger(st.committed_slot) ||
-      st.committed_slot < 0)
+    (!Number.isInteger(st.committed_slot) || st.committed_slot < 0)
   ) {
     throw new Error(`invalid witness status from ${node}: invalid committed_slot`)
   }
@@ -1169,11 +1184,7 @@ export const createContainerProbeClient = ({
           const wmRes = await runSql(
             `UPDATE ${fenceTable} SET watermark = ${nextWatermark} WHERE id = 'active' RETURNING watermark`
           )
-          const rawWatermark = wmRes.rows?.[0]?.[0]
-          const committedWatermark =
-            rawWatermark === undefined || rawWatermark === null || rawWatermark === ''
-              ? NaN
-              : Number(rawWatermark)
+          const committedWatermark = parseFiniteFenceNum(wmRes.rows?.[0]?.[0])
           if (!Number.isFinite(committedWatermark)) {
             throw new Error(`invalid server RETURNING watermark on ${node}`)
           }

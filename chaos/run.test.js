@@ -227,6 +227,10 @@ describe('docker/chaos/run.js', () => {
     )
     expect(() => parseArgs(['--rounds', '0'])).toThrow(/--rounds must be a positive/)
     expect(() => parseArgs(['--nodes'])).toThrow(/missing value/)
+    expect(() => parseArgs(['--seed', ''])).toThrow(/--seed must be a non-negative/)
+    expect(() => parseArgs(['--seed', '   '])).toThrow(/--seed must be a non-negative/)
+    expect(() => parseArgs(['--seed', '1.5'])).toThrow(/--seed must be a non-negative/)
+    expect(() => parseArgs(['--s3-port', '   '])).toThrow(/--s3-port must be 1..65535/)
     expect(() => parseArgs(['--bogus'])).toThrow(/unknown argument/)
     expect(() => parseArgs(['--project', '../bad'])).toThrow(/invalid --project/)
   })
@@ -506,8 +510,31 @@ describe('docker/chaos/run.js', () => {
       const compact2Nt = readFileSync(join(ws.confDir, 'compact2', 'node.nt'), 'utf8')
       expect(compact2Nt).toContain(`peer_listen: ${ws.serviceIps['compact-2']}:9000`)
       expect(compact2Nt).not.toMatch(/anydb-\d+:/)
+      const defaultOverride = readFileSync(ws.overridePath, 'utf8')
+      expect(defaultOverride).not.toContain('ports:')
     } finally {
       if (existsSync(ws.tempDir)) rmSync(ws.tempDir, { recursive: true, force: true })
+    }
+
+    const customWs = createChaosWorkspace({
+      nodes: 3,
+      project: 'anydb_chaos_ws_9020',
+      s3Port: 9020
+    })
+    try {
+      expect(customWs.s3Port).toBe(9020)
+      for (let idx = 1; idx <= 3; idx += 1) {
+        const s3Nt = readFileSync(join(customWs.confDir, `node${idx}`, 's3.nt'), 'utf8')
+        expect(s3Nt).toContain('plain_listen: 0.0.0.0:9020')
+      }
+      const customOverride = readFileSync(customWs.overridePath, 'utf8')
+      expect(customOverride).toContain("      - '127.0.0.1::9020'")
+    } finally {
+      if (existsSync(customWs.tempDir)) rmSync(customWs.tempDir, { recursive: true, force: true })
+    }
+
+    for (const badPort of [0, 65536, '9010', 9010.5]) {
+      expect(() => createChaosWorkspace({ s3Port: badPort })).toThrow(/s3Port must be 1..65535/)
     }
   })
 
@@ -1578,7 +1605,11 @@ describe('docker/chaos/run.js', () => {
       }
     })
 
-    // Empty string / whitespace / non-numeric PG fence rows must fail closed instead of coercing to 0.
+    // Empty string / whitespace / non-numeric / non-primitive PG fence rows must fail closed instead of coercing to 0.
+    await expect(strictClient.readFenceState({ node: 'anydb-1' })).rejects.toThrow(
+      /invalid server fence state on anydb-1/
+    )
+    fenceRow = [false, []]
     await expect(strictClient.readFenceState({ node: 'anydb-1' })).rejects.toThrow(
       /invalid server fence state on anydb-1/
     )
@@ -1612,7 +1643,8 @@ describe('docker/chaos/run.js', () => {
     expect(cancelledUrls).toContain('/healthz')
   })
 
-  test('container probe client fails closed when server UPDATE RETURNING watermark omits row', async () => {
+  test('container probe client fails closed when server UPDATE RETURNING watermark omits row or returns whitespace', async () => {
+    let returningRows = []
     const client = createContainerProbeClient({
       exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
       composeBase: ['docker', 'compose', '-p', 'wm_probe'],
@@ -1622,7 +1654,7 @@ describe('docker/chaos/run.js', () => {
           return { columns: ['gen', 'watermark'], rows: [['1', '0']], tag: 'SELECT 1' }
         }
         if (sql.includes('UPDATE chaos_fence_') && sql.includes('RETURNING watermark')) {
-          return { columns: ['watermark'], rows: [], tag: 'UPDATE 1' }
+          return { columns: ['watermark'], rows: returningRows, tag: 'UPDATE 1' }
         }
         return { columns: [], rows: [], tag: 'OK' }
       }
@@ -1635,6 +1667,18 @@ describe('docker/chaos/run.js', () => {
         value: Buffer.from('v-wm'),
         generation: 1,
         seq: 7
+      })
+    ).rejects.toThrow(/invalid server RETURNING watermark/)
+
+    returningRows = [['   ']]
+    await expect(
+      client.write({
+        node: 'anydb-1',
+        op: 'put',
+        key: Buffer.from('k-wm-ws'),
+        value: Buffer.from('v-wm-ws'),
+        generation: 1,
+        seq: 8
       })
     ).rejects.toThrow(/invalid server RETURNING watermark/)
   })
