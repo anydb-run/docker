@@ -1152,7 +1152,7 @@ export const createContainerProbeClient = ({
           }
 
           if (op === 'delete') {
-            await runSql(`DELETE FROM ${kvTable} WHERE k = '${kHex}'`)
+            await runSql(`DELETE FROM ${kvTable} WHERE k = '${kHex}' AND gen <= ${generation}`)
           } else if (op === 'cas') {
             if (!hasExpected || expected === null || expected === undefined) {
               const res = await runSql(
@@ -1175,9 +1175,16 @@ export const createContainerProbeClient = ({
               }
             }
           } else {
-            await runSql(
-              `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, gen = EXCLUDED.gen`
+            const putRes = await runSql(
+              `INSERT INTO ${kvTable} (k, v, gen) VALUES ('${kHex}', '${vHex}', ${generation}) ` +
+                `ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, gen = EXCLUDED.gen ` +
+                `WHERE ${kvTable}.gen <= EXCLUDED.gen RETURNING k`
             )
+            if (putRes.rows.length === 0) {
+              await runSql('ROLLBACK')
+              inTxn = false
+              return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
+            }
           }
 
           const nextWatermark = Math.max(serverWatermark + 1, seq)
@@ -1190,7 +1197,12 @@ export const createContainerProbeClient = ({
           }
           await runSql('COMMIT')
           inTxn = false
-          return { ok: true, generation, commitWatermark: committedWatermark, ackPosition: seq }
+          return {
+            ok: true,
+            generation,
+            commitWatermark: committedWatermark,
+            ackPosition: committedWatermark
+          }
         } catch (err) {
           if (inTxn && !err?.isTransportError) {
             try {
@@ -1386,6 +1398,24 @@ const createMonotonicClock = () => {
 const ratioOrNull = (num, den) =>
   typeof num === 'number' && typeof den === 'number' && den > 0 ? num / den : null
 
+// Validates server-returned commitWatermark and ackPosition on successful writes.
+const resolveServerWriteAck = (ack, defaultGeneration) => {
+  if (typeof ack?.commitWatermark !== 'number' || !Number.isFinite(ack.commitWatermark)) {
+    throw new Error('client.write ack missing finite commitWatermark')
+  }
+  if (typeof ack?.ackPosition !== 'number' || !Number.isFinite(ack.ackPosition)) {
+    throw new Error('client.write ack missing finite ackPosition')
+  }
+  return {
+    generation:
+      typeof ack.generation === 'number' && Number.isFinite(ack.generation)
+        ? ack.generation
+        : defaultGeneration,
+    commitWatermark: ack.commitWatermark,
+    ackPosition: ack.ackPosition
+  }
+}
+
 // Plans deterministic fault-injection hooks scaled cleanly to round count.
 export const buildFaultSchedule = (
   rounds,
@@ -1514,11 +1544,10 @@ const runFaultEvent = async ({
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
+      const resolvedAck = resolveServerWriteAck(fencedResp, staleGen)
       ledger.commitAck(fencedSeq, {
-        generation: fencedResp.generation ?? staleGen,
-        commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
-        finishedAtNs: fencedFinishedAtNs,
-        ackPosition: fencedResp.ackPosition ?? fencedSeq
+        ...resolvedAck,
+        finishedAtNs: fencedFinishedAtNs
       })
     } else {
       ledger.recordAbort(fencedSeq, {
@@ -1591,11 +1620,10 @@ const runFaultEvent = async ({
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
+      const resolvedAck = resolveServerWriteAck(fencedResp, staleGen)
       ledger.commitAck(fencedSeq, {
-        generation: fencedResp.generation ?? staleGen,
-        commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
-        finishedAtNs: fencedFinishedAtNs,
-        ackPosition: fencedResp.ackPosition ?? fencedSeq
+        ...resolvedAck,
+        finishedAtNs: fencedFinishedAtNs
       })
     } else {
       ledger.recordAbort(fencedSeq, {
@@ -1768,11 +1796,10 @@ const runWorkloadPhase = async ({
     })
     const finishedAtNs = nowNs()
     if (writeRes.ok) {
+      const resolvedAck = resolveServerWriteAck(writeRes, generationRef.value)
       ledger.commitAck(seq, {
-        generation: writeRes.generation ?? generationRef.value,
-        commitWatermark: writeRes.commitWatermark ?? seq,
-        finishedAtNs,
-        ackPosition: writeRes.ackPosition ?? seq
+        ...resolvedAck,
+        finishedAtNs
       })
     } else if (writeRes.ambiguous) {
       ledger.recordAmbiguous(seq, {

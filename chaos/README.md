@@ -1,6 +1,6 @@
 # 零侵入多进程故障演练容器脚手架
 
-本目录提供独立隔离的多进程容器演练模板（服务于多节点故障演练与持续写入交接验证），打包服务端 `anydbd`、命令行工具 `anydb` 与独立无状态压缩守护进程 `anydb-compactd`，通过只读挂载每节点 `--conf-dir`（`node.nt`、`pg.nt`、`obj.nt`、`compact.nt`）与独立命名卷运行，不触碰宿主机任何系统目录或常驻服务。
+本目录提供独立隔离的多进程容器演练模板（服务于多节点故障演练与持续写入交接验证），打包服务端 `anydbd`、命令行工具 `anydb` 与独立无状态压缩守护进程 `anydb-compactd`，通过只读挂载每节点 `--conf-dir`（`node.nt`、`pg.nt`、`s3.nt`、`obj.nt`、`compact.nt`）与独立命名卷运行，不触碰宿主机任何系统目录或常驻服务。
 
 ## 目录内容
 
@@ -9,7 +9,7 @@
 
 ## 准备只读配置目录
 
-在独立临时目录下按节点准备配置文件（节点容器目录含 `node.nt`、`pg.nt`、`obj.nt`，压缩容器目录含 `node.nt` 与 `compact.nt`），例如：
+在独立临时目录下按节点准备配置文件（节点容器目录含 `node.nt`、`pg.nt`、`s3.nt`、`obj.nt`、`compact.nt`，压缩容器目录含 `node.nt` 与 `compact.nt`），例如：
 
 ```sh
 export CHAOS_CONF_DIR=/tmp/anydb-chaos-conf
@@ -27,6 +27,7 @@ docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml build
 docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml up -d
 docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml ps
 docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml port anydb-1 5432
+docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml port anydb-1 9010
 docker compose -p anydb-chaos-1 -f docker/chaos/compose.yaml port anydb-1 9187
 ```
 

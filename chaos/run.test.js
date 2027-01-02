@@ -116,7 +116,7 @@ const createMockRig = ({
         if (op === 'delete') kv.delete(kHex)
         else kv.set(kHex, toBytes(value))
         watermark = Math.max(watermark + 1, seq)
-        return { ok: true, generation, commitWatermark: watermark, ackPosition: seq }
+        return { ok: true, generation, commitWatermark: watermark, ackPosition: watermark }
       },
       async pointRead({ key }) {
         const kHex = keyToHex(key)
@@ -782,12 +782,19 @@ describe('docker/chaos/run.js', () => {
       if (sql.includes('INSERT INTO chaos_ledger_')) {
         const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(sql)
         const [, k, v, gen] = m
+        const g = Number(gen)
         if (sql.includes('DO NOTHING RETURNING k')) {
           if (kvRows.has(k)) return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
-          kvRows.set(k, { v, gen: Number(gen) })
+          kvRows.set(k, { v, gen: g })
           return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
         }
-        kvRows.set(k, { v, gen: Number(gen) })
+        if (sql.includes('DO UPDATE') && sql.includes('.gen <= EXCLUDED.gen')) {
+          const cur = kvRows.get(k)
+          if (cur && cur.gen > g) return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
+          kvRows.set(k, { v, gen: g })
+          return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
+        }
+        kvRows.set(k, { v, gen: g })
         return { columns: [], rows: [], tag: 'INSERT 0 1' }
       }
       if (sql.includes('UPDATE chaos_ledger_')) {
@@ -799,7 +806,11 @@ describe('docker/chaos/run.js', () => {
         return { columns: ['k'], rows: [[k]], tag: 'UPDATE 1' }
       }
       if (sql.includes('DELETE FROM chaos_ledger_')) {
-        const m = /WHERE k = '([^']*)'/.exec(sql)
+        const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(sql)
+        const cur = kvRows.get(m[1])
+        if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
+          return { columns: [], rows: [], tag: 'DELETE 0' }
+        }
         kvRows.delete(m[1])
         return { columns: [], rows: [], tag: 'DELETE 1' }
       }
@@ -1215,17 +1226,48 @@ describe('docker/chaos/run.js', () => {
               sock.write(encodeRows(['watermark'], [[String(serverWatermark)]], 'UPDATE 1'))
             } else if (sql.includes('INSERT INTO chaos_ledger_')) {
               const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(sql)
-              kvRows.set(m[1], m[2])
+              const [, k, v, genStr] = m
+              const g = Number(genStr)
+              if (sql.includes('DO UPDATE') && sql.includes('.gen <= EXCLUDED.gen')) {
+                const cur = kvRows.get(k)
+                if (cur && cur.gen > g) {
+                  sock.write(encodeRows(['k'], [], 'INSERT 0 0'))
+                  continue
+                }
+                kvRows.set(k, { v, gen: g })
+                sock.write(encodeRows(['k'], [[k]], 'INSERT 0 1'))
+                continue
+              }
+              kvRows.set(k, { v, gen: g })
               sock.write(
                 Buffer.concat([
                   encodeBe('C', Buffer.from('INSERT 0 1\0', 'utf8')),
                   encodeBe('Z', Buffer.from('I', 'utf8'))
                 ])
               )
+            } else if (sql.includes('DELETE FROM chaos_ledger_')) {
+              const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(sql)
+              const cur = kvRows.get(m[1])
+              if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
+                sock.write(
+                  Buffer.concat([
+                    encodeBe('C', Buffer.from('DELETE 0\0', 'utf8')),
+                    encodeBe('Z', Buffer.from('I', 'utf8'))
+                  ])
+                )
+              } else {
+                const existed = kvRows.delete(m[1])
+                sock.write(
+                  Buffer.concat([
+                    encodeBe('C', Buffer.from(`${existed ? 'DELETE 1' : 'DELETE 0'}\0`, 'utf8')),
+                    encodeBe('Z', Buffer.from('I', 'utf8'))
+                  ])
+                )
+              }
             } else if (sql.includes('SELECT v FROM chaos_ledger_')) {
               const m = /WHERE k = '([^']*)'/.exec(sql)
               const hit = kvRows.get(m[1])
-              sock.write(encodeRows(['v'], hit ? [[hit]] : [], hit ? 'SELECT 1' : 'SELECT 0'))
+              sock.write(encodeRows(['v'], hit ? [[hit.v]] : [], hit ? 'SELECT 1' : 'SELECT 0'))
             } else {
               sock.write(
                 Buffer.concat([
@@ -1656,6 +1698,9 @@ describe('docker/chaos/run.js', () => {
         if (sql.includes('UPDATE chaos_fence_') && sql.includes('RETURNING watermark')) {
           return { columns: ['watermark'], rows: returningRows, tag: 'UPDATE 1' }
         }
+        if (sql.includes('RETURNING k')) {
+          return { columns: ['k'], rows: [['k']], tag: 'INSERT 0 1' }
+        }
         return { columns: [], rows: [], tag: 'OK' }
       }
     })
@@ -1803,6 +1848,9 @@ describe('docker/chaos/run.js', () => {
             if (trimmed.includes('INSERT INTO chaos_ledger_')) {
               const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(trimmed)
               if (m) kv.set(m[1], m[2])
+              if (trimmed.includes('RETURNING k')) {
+                return { column_li: ['k'], row_li: [[m?.[1] ?? 'k']], tag: 'INSERT 0 1' }
+              }
               return { column_li: [], row_li: [], tag: 'INSERT 0 1' }
             }
             if (trimmed.includes('RETURNING watermark')) {
@@ -2083,5 +2131,132 @@ describe('docker/chaos/run.js', () => {
     )
     expect(res.ok).toBe(true)
     expect(Math.max(...seenGens)).toBeGreaterThanOrEqual(13)
+  })
+
+  test('container probe client enforces server ackPosition and row-level gen guard on put/delete', async () => {
+    const kvRows = new Map()
+    const fenceRow = { gen: 2, watermark: 14 }
+    const client = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:35431', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'row_guard_probe'],
+      env: {},
+      pgQueryImpl: async ({ sql }) => {
+        const trimmed = sql.trim()
+        if (trimmed === 'BEGIN' || trimmed === 'COMMIT' || trimmed === 'ROLLBACK') {
+          return { columns: [], rows: [], tag: trimmed }
+        }
+        if (trimmed.startsWith('CREATE TABLE IF NOT EXISTS')) {
+          return { columns: [], rows: [], tag: 'CREATE TABLE' }
+        }
+        if (trimmed.includes('INSERT INTO chaos_fence_') && trimmed.includes('DO NOTHING')) {
+          return { columns: [], rows: [], tag: 'INSERT 0 0' }
+        }
+        if (trimmed.includes('SELECT gen, watermark FROM chaos_fence_')) {
+          return {
+            columns: ['gen', 'watermark'],
+            rows: [[String(fenceRow.gen), String(fenceRow.watermark)]],
+            tag: 'SELECT 1'
+          }
+        }
+        if (trimmed.includes('UPDATE chaos_fence_') && trimmed.includes('RETURNING watermark')) {
+          const m = /SET watermark = (\d+)/.exec(trimmed)
+          fenceRow.watermark = Number(m[1])
+          return { columns: ['watermark'], rows: [[String(fenceRow.watermark)]], tag: 'UPDATE 1' }
+        }
+        if (trimmed.includes('INSERT INTO chaos_ledger_')) {
+          const m = /VALUES \('([^']*)', '([^']*)', (\d+)\)/.exec(trimmed)
+          const [, k, v, genStr] = m
+          const g = Number(genStr)
+          const cur = kvRows.get(k)
+          if (cur && cur.gen > g) {
+            return { columns: ['k'], rows: [], tag: 'INSERT 0 0' }
+          }
+          kvRows.set(k, { v, gen: g })
+          return { columns: ['k'], rows: [[k]], tag: 'INSERT 0 1' }
+        }
+        if (trimmed.includes('DELETE FROM chaos_ledger_')) {
+          const m = /WHERE k = '([^']*)'(?:\s+AND gen <= (\d+))?/.exec(trimmed)
+          const cur = kvRows.get(m[1])
+          if (cur && m[2] !== undefined && cur.gen > Number(m[2])) {
+            return { columns: [], rows: [], tag: 'DELETE 0' }
+          }
+          kvRows.delete(m[1])
+          return { columns: [], rows: [], tag: 'DELETE 1' }
+        }
+        throw new Error(`unhandled SQL: ${trimmed}`)
+      }
+    })
+
+    // Server watermark (14 -> 15) must be echoed in both commitWatermark and ackPosition,
+    // even when client seq=1 is smaller.
+    const ack = await client.write({
+      node: 'anydb-1',
+      op: 'put',
+      key: Buffer.from('k-wm-ahead'),
+      value: Buffer.from('v-ahead'),
+      generation: 2,
+      seq: 1
+    })
+    expect(ack).toEqual({ ok: true, generation: 2, commitWatermark: 15, ackPosition: 15 })
+    expect(fenceRow.watermark).toBe(15)
+
+    // Higher-gen row cannot be overwritten or deleted by an older generation.
+    const guardHex = keyToHex(Buffer.from('k-row-guard'))
+    const newerHex = keyToHex(Buffer.from('newer-val'))
+    kvRows.set(guardHex, { v: newerHex, gen: 5 })
+
+    const fencedPut = await client.write({
+      node: 'anydb-1',
+      op: 'put',
+      key: Buffer.from('k-row-guard'),
+      value: Buffer.from('stale-put'),
+      generation: 2,
+      seq: 16
+    })
+    expect(fencedPut).toEqual({ ok: false, fenced: true, reason: 'fenced_stale_generation' })
+    expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+
+    await client.write({
+      node: 'anydb-1',
+      op: 'delete',
+      key: Buffer.from('k-row-guard'),
+      generation: 2,
+      seq: 17
+    })
+    expect(kvRows.get(guardHex)).toEqual({ v: newerHex, gen: 5 })
+  })
+
+  test('runChaos fails closed when client.write omits server commitWatermark or ackPosition', async () => {
+    for (const missingField of ['commitWatermark', 'ackPosition']) {
+      const rig = createMockRig()
+      const factory = (ctx) => {
+        const base = rig.clientFactory(ctx)
+        return {
+          ...base,
+          async write(args) {
+            const res = await base.write(args)
+            if (res.ok) {
+              const copy = { ...res }
+              delete copy[missingField]
+              return copy
+            }
+            return res
+          }
+        }
+      }
+      await expect(
+        runChaos(
+          {
+            nodes: 3,
+            rounds: 4,
+            noFaults: true,
+            seed: 41,
+            project: `anydb_chaos_no_${missingField}`
+          },
+          { exec: rig.exec, clientFactory: factory }
+        )
+      ).rejects.toThrow(`client.write ack missing finite ${missingField}`)
+      expect(existsSync(rig.getTempDir())).toBe(false)
+    }
   })
 })
