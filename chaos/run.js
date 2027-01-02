@@ -576,6 +576,75 @@ const parseS3Target = (raw, { defaultAccessKey, defaultSecretKey, defaultRegion 
 const ADMIN_TOKEN_ENGINE_MASK = 65n
 const ADMIN_TOKEN_CAP_MASK = 4611686018427387904n
 
+const parseFiniteFenceNum = (raw) => {
+  if (raw === undefined || raw === null) return NaN
+  if (typeof raw === 'string' && raw.trim() === '') return NaN
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : NaN
+}
+
+const parseExpectedNodeId = (node) => {
+  if (typeof node !== 'string') return null
+  const m = /^anydb-(\d+)$/.exec(node)
+  return m ? Number(m[1]) : null
+}
+
+// Validates the full 9-field WitnessStatus contract shared with
+// `anydb/app/srv/src/server/node_witness/relay.rs`.
+export const assertWitnessStatus = (st, node = null) => {
+  if (!st || typeof st !== 'object' || Array.isArray(st)) {
+    throw new Error(`invalid witness status from ${node}: ${JSON.stringify(st)}`)
+  }
+  if (typeof st.self_id !== 'number' || !Number.isInteger(st.self_id) || st.self_id < 1) {
+    throw new Error(`invalid witness status from ${node}: missing numeric self_id`)
+  }
+  const expectedId = parseExpectedNodeId(node)
+  if (expectedId !== null && st.self_id !== expectedId) {
+    throw new Error(`witness status node mismatch on ${node}: got self_id=${st.self_id}`)
+  }
+  if (typeof st.local_addr !== 'string' || st.local_addr.trim() === '') {
+    throw new Error(`invalid witness status from ${node}: missing local_addr`)
+  }
+  if (
+    !Array.isArray(st.local_addr_li) ||
+    st.local_addr_li.length === 0 ||
+    st.local_addr_li.some((addr) => typeof addr !== 'string' || addr.trim() === '')
+  ) {
+    throw new Error(`invalid witness status from ${node}: missing local_addr_li`)
+  }
+  if (
+    !Array.isArray(st.member_li) ||
+    st.member_li.length === 0 ||
+    st.member_li.some((id) => typeof id !== 'number' || !Number.isInteger(id) || id < 1)
+  ) {
+    throw new Error(`invalid witness status from ${node}: missing non-empty member_li`)
+  }
+  if (
+    !Array.isArray(st.comm_peer_li) ||
+    st.comm_peer_li.some((id) => typeof id !== 'number' || !Number.isInteger(id) || id < 1)
+  ) {
+    throw new Error(`invalid witness status from ${node}: missing comm_peer_li`)
+  }
+  if (typeof st.fenced !== 'boolean') {
+    throw new Error(`invalid witness status from ${node}: missing boolean fenced`)
+  }
+  if (
+    st.committed_slot !== null &&
+    (typeof st.committed_slot !== 'number' ||
+      !Number.isInteger(st.committed_slot) ||
+      st.committed_slot < 0)
+  ) {
+    throw new Error(`invalid witness status from ${node}: invalid committed_slot`)
+  }
+  if (!Number.isInteger(st.term) || st.term < 0) {
+    throw new Error(`invalid witness status from ${node}: invalid term`)
+  }
+  if (!Number.isInteger(st.member_epoch) || st.member_epoch < 0) {
+    throw new Error(`invalid witness status from ${node}: invalid member_epoch`)
+  }
+  return st
+}
+
 export const createContainerProbeClient = ({
   exec,
   composeBase,
@@ -805,13 +874,18 @@ export const createContainerProbeClient = ({
 
     let resp = await fetchWithToken(cachedAdminToken)
     if (resp.status === 401) {
+      await resp.body?.cancel?.().catch(() => {})
       const refreshed = await mintAdminToken(node)
-      if (refreshed) {
-        resp = await fetchWithToken(refreshed)
+      if (!refreshed) {
+        throw new Error(`${node} ${path} failed with HTTP 401`)
       }
+      resp = await fetchWithToken(refreshed)
     }
     if (!resp.ok) {
-      throw new Error(`${node} ${path} failed with HTTP ${resp.status}`)
+      const errText = await resp.text().catch(() => '')
+      throw new Error(
+        `${node} ${path} failed with HTTP ${resp.status}${errText ? `: ${errText}` : ''}`
+      )
     }
     return resp.json()
   }
@@ -854,6 +928,7 @@ export const createContainerProbeClient = ({
       const res = await fetchImpl(`${target.endpoint}/`, { method: 'HEAD' })
       const reqId = res.headers.get('x-amz-request-id') ?? ''
       const server = res.headers.get('server') ?? ''
+      await res.body?.cancel?.().catch(() => {})
       if (/rustfs/i.test(server)) {
         throw new Error(`refusing reference RustFS endpoint ${target.endpoint} (server: ${server})`)
       }
@@ -881,6 +956,7 @@ export const createContainerProbeClient = ({
     })
     const resp = await fetchImpl(url, { method: 'PUT', headers, body: '' })
     if (resp.status === 200 || resp.status === 204) {
+      await resp.body?.cancel?.().catch(() => {})
       ensuredBuckets.add(cacheKey)
       return
     }
@@ -916,18 +992,21 @@ export const createContainerProbeClient = ({
           const checkRes = await runSql(
             `SELECT gen, watermark FROM ${fenceTable} WHERE id = 'active' FOR UPDATE`
           )
-          const serverGen = Number(checkRes.rows?.[0]?.[0])
-          const serverWatermark = Number(checkRes.rows?.[0]?.[1])
+          const serverGen = parseFiniteFenceNum(checkRes.rows?.[0]?.[0])
+          const serverWatermark = parseFiniteFenceNum(checkRes.rows?.[0]?.[1])
           if (!Number.isFinite(serverGen) || serverGen < generation) {
             throw new Error(
               `server fence generation on ${targetNode} failed to advance to ${generation} (got ${serverGen})`
             )
           }
+          if (!Number.isFinite(serverWatermark)) {
+            throw new Error(`invalid server fence state on ${targetNode}`)
+          }
           await runSql('COMMIT')
           inTxn = false
           return {
             generation: serverGen,
-            watermark: Number.isFinite(serverWatermark) ? serverWatermark : 0
+            watermark: serverWatermark
           }
         } catch (err) {
           if (inTxn && !err?.isTransportError) {
@@ -987,10 +1066,12 @@ export const createContainerProbeClient = ({
                 lastErr = `missing mapped admin port 9187 for ${svc}`
               } else {
                 const liveResp = await fetchImpl(`http://${hostPort}/livez`)
+                await liveResp.body?.cancel?.().catch(() => {})
                 if (!liveResp.ok) {
                   lastErr = `/livez HTTP ${liveResp.status}`
                 } else {
                   const healthResp = await fetchImpl(`http://${hostPort}/healthz`)
+                  await healthResp.body?.cancel?.().catch(() => {})
                   if (healthResp.ok) {
                     ready = true
                     break
@@ -1013,9 +1094,15 @@ export const createContainerProbeClient = ({
       }
     },
     async write({ node, op, key, value, expected, hasExpected, generation, seq }) {
+      if (!Number.isInteger(generation) || generation < 1) {
+        throw new Error(`generation must be a positive integer, got ${JSON.stringify(generation)}`)
+      }
+      if (!Number.isInteger(seq) || seq < 1) {
+        throw new Error(`seq must be a positive integer, got ${JSON.stringify(seq)}`)
+      }
       await ensureTables(node)
       const kHex = keyToHex(key)
-      const vHex = value ? keyToHex(value) : ''
+      const vHex = value === null || value === undefined ? '' : keyToHex(value)
       return withPgSession(node, async (runSql) => {
         let inTxn = false
         try {
@@ -1027,8 +1114,8 @@ export const createContainerProbeClient = ({
           if (!fenceRes.rows?.length) {
             throw new Error(`missing server fence row on ${node}`)
           }
-          const serverGen = Number(fenceRes.rows[0][0])
-          const serverWatermark = Number(fenceRes.rows[0][1])
+          const serverGen = parseFiniteFenceNum(fenceRes.rows[0][0])
+          const serverWatermark = parseFiniteFenceNum(fenceRes.rows[0][1])
           if (!Number.isFinite(serverGen) || !Number.isFinite(serverWatermark)) {
             throw new Error(`invalid server fence state on ${node}`)
           }
@@ -1110,10 +1197,15 @@ export const createContainerProbeClient = ({
         `SELECT gen, watermark FROM ${fenceTable} WHERE id = 'active'`
       )
       if (res.rows.length === 0) return null
+      const gen = parseFiniteFenceNum(res.rows[0][0])
+      const watermark = parseFiniteFenceNum(res.rows[0][1])
+      if (!Number.isFinite(gen) || !Number.isFinite(watermark)) {
+        throw new Error(`invalid server fence state on ${targetNode}`)
+      }
       return {
         id: 'active',
-        gen: Number(res.rows[0][0]),
-        watermark: Number(res.rows[0][1])
+        gen,
+        watermark
       }
     },
     async pointRead({ node, key }) {
@@ -1156,6 +1248,7 @@ export const createContainerProbeClient = ({
           `S3 PUT ${resolvedBucket}/${id} on ${node} failed (HTTP ${resp.status}): ${text}`
         )
       }
+      await resp.body?.cancel?.().catch(() => {})
       return { id, nodeId: node, sha256: sha256Hex(body), size: body.length }
     },
     async readObject({ node, id }) {
@@ -1171,6 +1264,15 @@ export const createContainerProbeClient = ({
         region: target.region
       })
       const resp = await fetchImpl(url, { method: 'GET', headers })
+      if (resp.status === 404) {
+        const text = await resp.text()
+        if (text.includes('NoSuchBucket')) {
+          throw new Error(
+            `S3 GET ${resolvedBucket}/${id} on ${node} failed (HTTP 404 NoSuchBucket): ${text}`
+          )
+        }
+        throw new Error(`S3 GET ${resolvedBucket}/${id} on ${node} failed (HTTP 404): ${text}`)
+      }
       if (!resp.ok) {
         const text = await resp.text()
         throw new Error(
@@ -1183,40 +1285,14 @@ export const createContainerProbeClient = ({
     async sampleConsensus({ nodes, step }) {
       const samples = []
       for (const node of nodes) {
-        const st = await adminGetJson(node, '/api/v1/witness/status')
-        if (!st || typeof st !== 'object') {
-          throw new Error(`invalid witness status from ${node}: ${JSON.stringify(st)}`)
-        }
-        if (typeof st.self_id !== 'number' || !Number.isFinite(st.self_id)) {
-          throw new Error(`invalid witness status from ${node}: missing numeric self_id`)
-        }
-        if (!Array.isArray(st.member_li) || st.member_li.length === 0) {
-          throw new Error(`invalid witness status from ${node}: missing non-empty member_li`)
-        }
-        if (!Array.isArray(st.comm_peer_li)) {
-          throw new Error(`invalid witness status from ${node}: missing comm_peer_li`)
-        }
-        if (typeof st.fenced !== 'boolean') {
-          throw new Error(`invalid witness status from ${node}: missing boolean fenced`)
-        }
-        if (
-          st.committed_slot !== null &&
-          (typeof st.committed_slot !== 'number' || !Number.isFinite(st.committed_slot))
-        ) {
-          throw new Error(`invalid witness status from ${node}: invalid committed_slot`)
-        }
-        if (!Number.isInteger(st.term) || st.term < 0) {
-          throw new Error(`invalid witness status from ${node}: invalid term`)
-        }
-        if (!Number.isInteger(st.member_epoch) || st.member_epoch < 0) {
-          throw new Error(`invalid witness status from ${node}: invalid member_epoch`)
-        }
+        const st = assertWitnessStatus(await adminGetJson(node, '/api/v1/witness/status'), node)
 
         const members = [...st.member_li].map(String).sort()
         samples.push({
           nodeId: node,
           selfId: st.self_id,
-          localAddr: st.local_addr ?? null,
+          localAddr: st.local_addr,
+          localAddrLi: [...st.local_addr_li],
           step,
           term: st.term,
           memberEpoch: st.member_epoch,
@@ -1233,10 +1309,12 @@ export const createContainerProbeClient = ({
       const probeStartMs = Date.now()
       const hostPort = await resolveMappedEndpoint(node, 9187)
       const liveResp = await fetchImpl(`http://${hostPort}/livez`)
+      await liveResp.body?.cancel?.().catch(() => {})
       if (!liveResp.ok) {
         throw new Error(`${node} livez failed with HTTP ${liveResp.status}`)
       }
       const healthResp = await fetchImpl(`http://${hostPort}/healthz`)
+      await healthResp.body?.cancel?.().catch(() => {})
       if (!healthResp.ok) {
         throw new Error(`${node} healthz failed with HTTP ${healthResp.status}`)
       }
@@ -1370,9 +1448,20 @@ const runFaultEvent = async ({
       exitCode: 137,
       signal: 'SIGKILL'
     })
+    const staleGen = generationRef.value
     generationRef.value += 1
     const surviving = [...healthySet][0]
-    await client.advanceGeneration?.(generationRef.value, { node: surviving })
+    if (!surviving) {
+      throw new Error('no surviving healthy nodes after kill')
+    }
+    const advKill = await client.advanceGeneration?.(generationRef.value, { node: surviving })
+    if (
+      advKill &&
+      Number.isFinite(advKill.generation) &&
+      advKill.generation > generationRef.value
+    ) {
+      generationRef.value = advKill.generation
+    }
 
     const fencedKey = scopedKey(ledger.namespace, `fenced-${fault.round}`)
     const fencedStartedAtNs = nowNs()
@@ -1381,7 +1470,7 @@ const runFaultEvent = async ({
       key: fencedKey,
       value: `stale-${fault.round}`,
       ownerId: fault.target,
-      generation: generationRef.value - 1,
+      generation: staleGen,
       targetNode: fault.target,
       expectFenced: true,
       startedAtNs: fencedStartedAtNs
@@ -1393,13 +1482,13 @@ const runFaultEvent = async ({
       value: Buffer.from(`stale-${fault.round}`),
       expected: null,
       hasExpected: false,
-      generation: generationRef.value - 1,
+      generation: staleGen,
       seq: fencedSeq
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
       ledger.commitAck(fencedSeq, {
-        generation: fencedResp.generation ?? generationRef.value - 1,
+        generation: fencedResp.generation ?? staleGen,
         commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
         finishedAtNs: fencedFinishedAtNs,
         ackPosition: fencedResp.ackPosition ?? fencedSeq
@@ -1407,7 +1496,7 @@ const runFaultEvent = async ({
     } else {
       ledger.recordAbort(fencedSeq, {
         reason: fencedResp.reason ?? 'fenced_stale_generation',
-        fencedRejected: fencedResp.fenced ?? true,
+        fencedRejected: Boolean(fencedResp.fenced),
         finishedAtNs: fencedFinishedAtNs
       })
     }
@@ -1440,9 +1529,16 @@ const runFaultEvent = async ({
     healthySet.delete(fault.target)
     await exec(['docker', 'network', 'disconnect', networkName, containerRef], { env })
     client.invalidateNode?.(fault.target)
+    const staleGen = generationRef.value
     generationRef.value += 1
     const surviving = [...healthySet][0]
-    await client.advanceGeneration?.(generationRef.value, { node: surviving })
+    if (!surviving) {
+      throw new Error('no surviving healthy nodes after network_disconnect')
+    }
+    const advNet = await client.advanceGeneration?.(generationRef.value, { node: surviving })
+    if (advNet && Number.isFinite(advNet.generation) && advNet.generation > generationRef.value) {
+      generationRef.value = advNet.generation
+    }
 
     const fencedKey = scopedKey(ledger.namespace, `fenced-net-${fault.round}`)
     const fencedStartedAtNs = nowNs()
@@ -1451,7 +1547,7 @@ const runFaultEvent = async ({
       key: fencedKey,
       value: `stale-net-${fault.round}`,
       ownerId: fault.target,
-      generation: generationRef.value - 1,
+      generation: staleGen,
       targetNode: fault.target,
       expectFenced: true,
       startedAtNs: fencedStartedAtNs
@@ -1463,13 +1559,13 @@ const runFaultEvent = async ({
       value: Buffer.from(`stale-net-${fault.round}`),
       expected: null,
       hasExpected: false,
-      generation: generationRef.value - 1,
+      generation: staleGen,
       seq: fencedSeq
     })
     const fencedFinishedAtNs = nowNs()
     if (fencedResp.ok) {
       ledger.commitAck(fencedSeq, {
-        generation: fencedResp.generation ?? generationRef.value - 1,
+        generation: fencedResp.generation ?? staleGen,
         commitWatermark: fencedResp.commitWatermark ?? fencedSeq,
         finishedAtNs: fencedFinishedAtNs,
         ackPosition: fencedResp.ackPosition ?? fencedSeq
@@ -1477,7 +1573,7 @@ const runFaultEvent = async ({
     } else {
       ledger.recordAbort(fencedSeq, {
         reason: fencedResp.reason ?? 'fenced_stale_generation',
-        fencedRejected: fencedResp.fenced ?? true,
+        fencedRejected: Boolean(fencedResp.fenced),
         finishedAtNs: fencedFinishedAtNs
       })
     }
@@ -1528,7 +1624,16 @@ const runFaultEvent = async ({
     await exec([...composeBase, ...profiles, 'up', '-d', '--wait', ...serviceNames], { env })
     for (const svc of serviceNames) healthySet.add(svc)
     await client.waitReady(serviceNames)
-    await client.advanceGeneration?.(generationRef.value, { node: serviceNames[0] })
+    const advRestart = await client.advanceGeneration?.(generationRef.value, {
+      node: serviceNames[0]
+    })
+    if (
+      advRestart &&
+      Number.isFinite(advRestart.generation) &&
+      advRestart.generation > generationRef.value
+    ) {
+      generationRef.value = advRestart.generation
+    }
     for (const svc of serviceNames) {
       const priorInfo = priorBoots.get(svc)
       const postInfo = await client.nodeBootInfo({ node: svc })
@@ -1709,22 +1814,9 @@ const runWorkloadPhase = async ({
 
   let serverFence = null
   if (typeof client.readFenceState === 'function') {
-    const fenceNode = [...healthySet][0]
-    if (!fenceNode) {
+    const healthyNodes = [...healthySet]
+    if (healthyNodes.length === 0) {
       throw new Error('no healthy nodes available to verify server fence watermark')
-    }
-    serverFence = await client.readFenceState({ node: fenceNode })
-    if (
-      !serverFence ||
-      !Number.isFinite(serverFence.gen) ||
-      !Number.isFinite(serverFence.watermark)
-    ) {
-      throw new Error(`missing or invalid server fence state on ${fenceNode}`)
-    }
-    if (serverFence.gen < generationRef.value) {
-      throw new Error(
-        `server fence generation ${serverFence.gen} lagged behind generation ${generationRef.value}`
-      )
     }
     const snapshot = ledger.snapshot()
     const maxAckedWm = snapshot.ops.reduce(
@@ -1734,11 +1826,25 @@ const runWorkloadPhase = async ({
           : acc,
       0
     )
-    if (serverFence.watermark < maxAckedWm) {
-      throw new Error(
-        `server watermark ${serverFence.watermark} lagged behind max acked commitWatermark ${maxAckedWm}`
-      )
+    const states = await Promise.all(healthyNodes.map((node) => client.readFenceState({ node })))
+    for (let idx = 0; idx < healthyNodes.length; idx += 1) {
+      const fenceNode = healthyNodes[idx]
+      const st = states[idx]
+      if (!st || !Number.isFinite(st.gen) || !Number.isFinite(st.watermark)) {
+        throw new Error(`missing or invalid server fence state on ${fenceNode}`)
+      }
+      if (st.gen < generationRef.value) {
+        throw new Error(
+          `server fence generation ${st.gen} lagged behind generation ${generationRef.value} on ${fenceNode}`
+        )
+      }
+      if (st.watermark < maxAckedWm) {
+        throw new Error(
+          `server watermark ${st.watermark} lagged behind max acked commitWatermark ${maxAckedWm} on ${fenceNode}`
+        )
+      }
     }
+    serverFence = states[0]
   }
 
   const report = {

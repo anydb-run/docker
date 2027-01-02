@@ -643,6 +643,7 @@ describe('docker/chaos/run.js', () => {
           JSON.stringify({
             self_id: 1,
             local_addr: '10.240.1.11:9002',
+            local_addr_li: ['10.240.1.11:9002', '10.240.1.11:9012'],
             member_li: witnessCallCount === 1 ? [1, 2, 3] : [1, 2],
             comm_peer_li: [1, 2, 3],
             term: witnessCallCount === 1 ? 2 : 3,
@@ -898,6 +899,7 @@ describe('docker/chaos/run.js', () => {
         nodeId: 'anydb-1',
         selfId: 1,
         localAddr: '10.240.1.11:9002',
+        localAddrLi: ['10.240.1.11:9002', '10.240.1.11:9012'],
         step: 1,
         term: 2,
         memberEpoch: 1,
@@ -910,6 +912,8 @@ describe('docker/chaos/run.js', () => {
     ])
     // Membership change on server advances term and memberEpoch from WitnessStatus directly.
     const samples2 = await client.sampleConsensus({ nodes: ['anydb-1'], step: 2, generation: 2 })
+    expect(samples2[0].localAddr).toBe('10.240.1.11:9002')
+    expect(samples2[0].localAddrLi).toEqual(['10.240.1.11:9002', '10.240.1.11:9012'])
     expect(samples2[0].term).toBe(3)
     expect(samples2[0].memberEpoch).toBe(2)
     expect(samples2[0].members).toEqual(['1', '2'])
@@ -1226,6 +1230,7 @@ describe('docker/chaos/run.js', () => {
           return Response.json({
             self_id: 1,
             local_addr: '127.0.0.1:9002',
+            local_addr_li: ['127.0.0.1:9002'],
             member_li: [1, 2, 3],
             comm_peer_li: [1, 2, 3],
             term: 5,
@@ -1324,6 +1329,8 @@ describe('docker/chaos/run.js', () => {
       expect(readObj.size).toBe(15)
 
       const samples = await client.sampleConsensus({ nodes: ['anydb-1'], step: 1, generation: 3 })
+      expect(samples[0].localAddr).toBe('127.0.0.1:9002')
+      expect(samples[0].localAddrLi).toEqual(['127.0.0.1:9002'])
       expect(samples[0].term).toBe(5)
       expect(samples[0].memberEpoch).toBe(7)
       expect(samples[0].commitWatermark).toBe(42)
@@ -1337,13 +1344,80 @@ describe('docker/chaos/run.js', () => {
     }
   })
 
-  test('container probe client fails closed when WitnessStatus omits or invalidates term or member_epoch', async () => {
+  test('container probe client fails closed across all 9 WitnessStatus fields and accepts null committed_slot', async () => {
+    const validBase = {
+      self_id: 1,
+      local_addr: '127.0.0.1:9002',
+      local_addr_li: ['127.0.0.1:9002'],
+      member_li: [1, 2, 3],
+      comm_peer_li: [1, 2, 3],
+      fenced: false,
+      committed_slot: 10,
+      term: 2,
+      member_epoch: 1
+    }
     const cases = [
+      {
+        label: 'non-object array payload',
+        status: [1, 2, 3],
+        err: /invalid witness status/
+      },
+      {
+        label: 'mismatched self_id',
+        status: { ...validBase, self_id: 2 },
+        err: /node mismatch on anydb-1/
+      },
+      {
+        label: 'zero self_id',
+        status: { ...validBase, self_id: 0 },
+        err: /missing numeric self_id/
+      },
+      {
+        label: 'missing local_addr',
+        status: { ...validBase, local_addr: '   ' },
+        err: /missing local_addr/
+      },
+      {
+        label: 'empty local_addr_li',
+        status: { ...validBase, local_addr_li: [] },
+        err: /missing local_addr_li/
+      },
+      {
+        label: 'blank element in local_addr_li',
+        status: { ...validBase, local_addr_li: ['127.0.0.1:9002', ''] },
+        err: /missing local_addr_li/
+      },
+      {
+        label: 'empty member_li',
+        status: { ...validBase, member_li: [] },
+        err: /missing non-empty member_li/
+      },
+      {
+        label: 'non-integer member_li',
+        status: { ...validBase, member_li: [1, '2'] },
+        err: /missing non-empty member_li/
+      },
+      {
+        label: 'non-integer comm_peer_li',
+        status: { ...validBase, comm_peer_li: [1, 0] },
+        err: /missing comm_peer_li/
+      },
+      {
+        label: 'missing boolean fenced',
+        status: { ...validBase, fenced: 'false' },
+        err: /missing boolean fenced/
+      },
+      {
+        label: 'negative committed_slot',
+        status: { ...validBase, committed_slot: -1 },
+        err: /invalid committed_slot/
+      },
       {
         label: 'missing term',
         status: {
           self_id: 1,
           local_addr: '127.0.0.1:9002',
+          local_addr_li: ['127.0.0.1:9002'],
           member_li: [1, 2, 3],
           comm_peer_li: [1, 2, 3],
           member_epoch: 1,
@@ -1355,14 +1429,8 @@ describe('docker/chaos/run.js', () => {
       {
         label: 'non-integer term',
         status: {
-          self_id: 1,
-          local_addr: '127.0.0.1:9002',
-          member_li: [1, 2, 3],
-          comm_peer_li: [1, 2, 3],
-          term: 1.5,
-          member_epoch: 1,
-          fenced: false,
-          committed_slot: 10
+          ...validBase,
+          term: 1.5
         },
         err: /invalid term/
       },
@@ -1371,6 +1439,7 @@ describe('docker/chaos/run.js', () => {
         status: {
           self_id: 1,
           local_addr: '127.0.0.1:9002',
+          local_addr_li: ['127.0.0.1:9002'],
           member_li: [1, 2, 3],
           comm_peer_li: [1, 2, 3],
           term: 2,
@@ -1383,14 +1452,8 @@ describe('docker/chaos/run.js', () => {
       {
         label: 'negative member_epoch',
         status: {
-          self_id: 1,
-          local_addr: '127.0.0.1:9002',
-          member_li: [1, 2, 3],
-          comm_peer_li: [1, 2, 3],
-          term: 2,
-          member_epoch: -1,
-          fenced: false,
-          committed_slot: 10
+          ...validBase,
+          member_epoch: -1
         },
         err: /invalid member_epoch/
       }
@@ -1401,13 +1464,126 @@ describe('docker/chaos/run.js', () => {
         exec: async () => ({ code: 0, stdout: '127.0.0.1:39181', stderr: '' }),
         composeBase: ['docker', 'compose', '-p', 'neg_probe'],
         env: {},
-        adminToken: 'adb1.neg.test',
+        adminToken: 'neg-bearer-token',
         fetchImpl: async () => new Response(JSON.stringify(tc.status), { status: 200 })
       })
       await expect(
         client.sampleConsensus({ nodes: ['anydb-1'], step: 1, generation: 2 })
       ).rejects.toThrow(tc.err)
     }
+
+    const nullSlotClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39181', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'null_slot_probe'],
+      env: {},
+      adminToken: 'valid-bearer-token',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ...validBase, committed_slot: null }), { status: 200 })
+    })
+    const nullSlotSamples = await nullSlotClient.sampleConsensus({
+      nodes: ['anydb-1'],
+      step: 1,
+      generation: 2
+    })
+    expect(nullSlotSamples[0].commitWatermark).toBe(0)
+    expect(nullSlotSamples[0].quorumCommitted).toBe(false)
+    expect(nullSlotSamples[0].localAddr).toBe('127.0.0.1:9002')
+    expect(nullSlotSamples[0].localAddrLi).toEqual(['127.0.0.1:9002'])
+  })
+
+  test('container probe client fails closed on S3 404 NoSuchBucket, invalid readFenceState/advanceGeneration, and drains response bodies', async () => {
+    const cancelledUrls = []
+    let s3Mode = 'no_such_bucket'
+    const makeTrackedResponse = (url, bodyText, init) => {
+      const resp = new Response(bodyText, init)
+      if (resp.body) {
+        const origCancel = resp.body.cancel.bind(resp.body)
+        resp.body.cancel = async (...args) => {
+          cancelledUrls.push(url)
+          return origCancel(...args)
+        }
+      }
+      return resp
+    }
+
+    let fenceRow = ['', '0']
+    const strictClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'strict_probe'],
+      env: {},
+      s3Port: 9010,
+      adminToken: 'strict-bearer-token',
+      pgQueryImpl: async ({ sql }) => {
+        if (sql.includes('SELECT gen, watermark FROM chaos_fence_')) {
+          return { columns: ['gen', 'watermark'], rows: [fenceRow], tag: 'SELECT 1' }
+        }
+        return { columns: [], rows: [], tag: 'OK' }
+      },
+      fetchImpl: async (url, init = {}) => {
+        const parsed = new URL(url)
+        if (parsed.pathname === '/livez' || parsed.pathname === '/healthz') {
+          return makeTrackedResponse(parsed.pathname, 'ok\n', { status: 200 })
+        }
+        if (init.method === 'HEAD' && parsed.pathname === '/') {
+          return makeTrackedResponse('HEAD /', '', {
+            status: 200,
+            headers: { 'x-amz-request-id': 'req-0001-0000000000000001' }
+          })
+        }
+        if (init.method === 'PUT' && parsed.pathname.split('/').filter(Boolean).length === 1) {
+          return makeTrackedResponse('PUT /bucket', '', {
+            status: 200,
+            headers: { 'x-amz-request-id': 'req-0001-0000000000000001' }
+          })
+        }
+        if (init.method === 'PUT') {
+          if (s3Mode === 'no_such_bucket') {
+            return new Response('<Error><Code>NoSuchBucket</Code></Error>', { status: 404 })
+          }
+          return makeTrackedResponse('PUT /bucket/obj', '', { status: 200 })
+        }
+        if (init.method === 'GET') {
+          if (s3Mode === 'no_such_bucket') {
+            return new Response('<Error><Code>NoSuchBucket</Code></Error>', { status: 404 })
+          }
+          return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 })
+        }
+        return new Response('not found', { status: 404 })
+      }
+    })
+
+    // Empty string / whitespace / non-numeric PG fence rows must fail closed instead of coercing to 0.
+    await expect(strictClient.readFenceState({ node: 'anydb-1' })).rejects.toThrow(
+      /invalid server fence state on anydb-1/
+    )
+    fenceRow = ['2', '   ']
+    await expect(strictClient.readFenceState({ node: 'anydb-1' })).rejects.toThrow(
+      /invalid server fence state on anydb-1/
+    )
+    await expect(strictClient.advanceGeneration(2, { node: 'anydb-1' })).rejects.toThrow(
+      /invalid server fence state on anydb-1/
+    )
+
+    // S3 404 NoSuchBucket and 404 NoSuchKey must fail closed.
+    await expect(strictClient.readObject({ node: 'anydb-1', id: 'obj-missing' })).rejects.toThrow(
+      /HTTP 404 NoSuchBucket/
+    )
+    await expect(
+      strictClient.putObject({ node: 'anydb-1', id: 'obj-missing', payload: Buffer.from('x') })
+    ).rejects.toThrow(/NoSuchBucket/)
+
+    s3Mode = 'ok_put_missing_key'
+    await strictClient.putObject({ node: 'anydb-1', id: 'obj-ok', payload: Buffer.from('ok') })
+    await expect(strictClient.readObject({ node: 'anydb-1', id: 'obj-404' })).rejects.toThrow(
+      /HTTP 404/
+    )
+
+    await strictClient.waitReady(['anydb-1'])
+    expect(cancelledUrls).toContain('HEAD /')
+    expect(cancelledUrls).toContain('PUT /bucket')
+    expect(cancelledUrls).toContain('PUT /bucket/obj')
+    expect(cancelledUrls).toContain('/livez')
+    expect(cancelledUrls).toContain('/healthz')
   })
 
   test('container probe client fails closed when server UPDATE RETURNING watermark omits row', async () => {
@@ -1786,5 +1962,56 @@ describe('docker/chaos/run.js', () => {
     )
     expect(dockerfile).not.toContain('compact/Cargo.toml')
     expect(dockerfile).not.toContain('/src/target/compact')
+  })
+
+  test('runChaos checks readFenceState across all healthy nodes and syncs higher server generation', async () => {
+    const lagNode2Rig = createMockRig()
+    const lagNode2Factory = (ctx) => {
+      const base = lagNode2Rig.clientFactory(ctx)
+      return {
+        ...base,
+        async readFenceState({ node }) {
+          const st = await base.readFenceState({ node })
+          return node === 'anydb-2' ? { ...st, gen: 1 } : st
+        }
+      }
+    }
+    await expect(
+      runChaos(
+        { nodes: 3, rounds: 10, seed: 7, project: 'anydb_chaos_lag_n2' },
+        { exec: lagNode2Rig.exec, clientFactory: lagNode2Factory }
+      )
+    ).rejects.toThrow(/server fence generation 1 lagged behind generation \d+ on anydb-2/)
+
+    const advRig = createMockRig()
+    const seenGens = []
+    const advFactory = (ctx) => {
+      const base = advRig.clientFactory(ctx)
+      let serverGen = 1
+      return {
+        ...base,
+        async advanceGeneration(generation) {
+          serverGen = Math.max(serverGen, generation + 5)
+          return { generation: serverGen, watermark: 0 }
+        },
+        async write(args) {
+          if (args.generation < serverGen) {
+            return { ok: false, fenced: true, reason: 'fenced_stale_generation' }
+          }
+          if (!args.expectFenced) seenGens.push(args.generation)
+          return base.write(args)
+        },
+        async readFenceState({ node }) {
+          const st = await base.readFenceState({ node })
+          return { ...st, gen: serverGen }
+        }
+      }
+    }
+    const res = await runChaos(
+      { nodes: 3, rounds: 10, seed: 7, project: 'anydb_chaos_sync_gen' },
+      { exec: advRig.exec, clientFactory: advFactory }
+    )
+    expect(res.ok).toBe(true)
+    expect(Math.max(...seenGens)).toBeGreaterThanOrEqual(13)
   })
 })
