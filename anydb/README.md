@@ -16,7 +16,8 @@ mkdir -p ./data/anydb
 chown 65532:65532 ./data/anydb
 
 docker run -d --name anydb \
-  -e ANYDB_POSTGRESQL_PASSWORD="change-me" \
+  -e ANYDB_INIT_USER="anydb" \
+  -e ANYDB_INIT_PASSWORD="change-me" \
   -p 127.0.0.1:5432:5432 \
   -p 127.0.0.1:6379:6379 \
   -p 127.0.0.1:9000:9000 \
@@ -32,7 +33,8 @@ mkdir -p ./data/anydb
 
 docker run -d --name anydb \
   --user "$(id -u):$(id -g)" \
-  -e ANYDB_POSTGRESQL_PASSWORD="change-me" \
+  -e ANYDB_INIT_USER="anydb" \
+  -e ANYDB_INIT_PASSWORD="change-me" \
   -p 127.0.0.1:5432:5432 \
   -p 127.0.0.1:6379:6379 \
   -p 127.0.0.1:9000:9000 \
@@ -60,7 +62,8 @@ services:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9187:9187"
     environment:
-      ANYDB_POSTGRESQL_PASSWORD: "${ANYDB_POSTGRESQL_PASSWORD:?set ANYDB_POSTGRESQL_PASSWORD}"
+      ANYDB_INIT_USER: "${ANYDB_INIT_USER:-anydb}"
+      ANYDB_INIT_PASSWORD: "${ANYDB_INIT_PASSWORD:?set ANYDB_INIT_PASSWORD}"
     volumes:
       - ./data/anydb:/var/lib/anydb
       # Optional: override S3 configuration or full config directory
@@ -82,7 +85,8 @@ The container runs as `nonroot:nonroot` (`65532:65532`) by default and has no sh
 
 ## Environment Variables and Credentials
 
-- `ANYDB_POSTGRESQL_PASSWORD` (required): Sets the password for the default PostgreSQL role `anydb`.
+- `ANYDB_INIT_PASSWORD` (required on initial bootstrap): Sets the password for the initial root admin user (`ANYDB_INIT_USER`, default `root` when unset, `anydb` in Compose).
+- `ANYDB_INIT_USER` (optional, default `anydb` in Compose): Sets the initial root admin username.
 - Default database: `anydb`
 - Default PostgreSQL user: `anydb`
 
