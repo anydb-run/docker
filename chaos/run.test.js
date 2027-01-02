@@ -2486,7 +2486,7 @@ describe('docker/chaos/run.js', () => {
       ['invalid JSON', [['not-json']]],
       ['ok false', [[JSON.stringify({ ok: false, access_key: TEST_AK2_KEY })]]],
       ['AK1 from SQL', [[JSON.stringify({ ok: true, access_key: ak1Key })]]],
-      ['malformed AK2', [[JSON.stringify({ ok: true, access_key: 'AK2SHORT' })]]]
+      ['malformed AK2', [[JSON.stringify({ ok: true, access_key: 'AK2' + 'SHORT' })]]]
     ]) {
       const badSqlClient = createContainerProbeClient({
         exec: async () => ({ code: 0, stdout: '127.0.0.1:39011', stderr: '' }),
