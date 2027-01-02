@@ -258,7 +258,7 @@ const buildContainerNodeConfig = (nodeId, cluster) => {
   }
   const s3Nt = {
     enabled: true,
-    plain_listen: '0.0.0.0:9010'
+    plain_listen: `0.0.0.0:${cluster.s3Port ?? 9010}`
   }
   const objNt = {
     enabled: true,
@@ -367,8 +367,12 @@ export const createChaosWorkspace = ({
   project = null,
   baseDir = null,
   workerCoreCnt = 1,
-  shardCount = 4
+  shardCount = 4,
+  s3Port = 9010
 } = {}) => {
+  if (!Number.isInteger(s3Port) || s3Port < 1 || s3Port > 65535) {
+    throw new Error(`s3Port must be 1..65535, got ${JSON.stringify(s3Port)}`)
+  }
   const tempDir =
     baseDir === null ? mkdtempSync(join(tmpdir(), 'anydb-chaos-')) : assertSafeHostDir(baseDir)
   mkdirSync(tempDir, { recursive: true })
@@ -406,6 +410,7 @@ export const createChaosWorkspace = ({
     clusterId: topo.clusterId,
     workerCoreCnt,
     shardCount,
+    s3Port,
     nodeIps,
     keyspacePrefix: topo.keyspacePrefix,
     leaseTtlMs: 2_000,
@@ -461,6 +466,7 @@ export const createChaosWorkspace = ({
     compactorNames,
     clusterId: topo.clusterId,
     keyspacePrefix: topo.keyspacePrefix,
+    s3Port,
     faultAnalysis: topo.faultAnalysis
   }
 }
@@ -1288,7 +1294,7 @@ export const createContainerProbeClient = ({
         const st = assertWitnessStatus(await adminGetJson(node, '/api/v1/witness/status'), node)
 
         const members = [...st.member_li].map(String).sort()
-        samples.push({
+        const sample = {
           nodeId: node,
           selfId: st.self_id,
           localAddr: st.local_addr,
@@ -1301,7 +1307,17 @@ export const createContainerProbeClient = ({
           fenced: st.fenced,
           members,
           commPeers: [...st.comm_peer_li].map(String).sort()
-        })
+        }
+        if (
+          Number.isInteger(st.owner_id) &&
+          st.owner_id >= 1 &&
+          Number.isInteger(st.owner_gen) &&
+          st.owner_gen >= 1
+        ) {
+          sample.ownerId = st.owner_id
+          sample.ownerGen = st.owner_gen
+        }
+        samples.push(sample)
       }
       return samples
     },
@@ -1882,6 +1898,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
     scenario,
     workerCoreCnt,
     shardCount,
+    s3Port: rawOptions.s3Port ?? 9010,
     haCompact: Boolean(rawOptions.haCompact),
     keepOnFail: Boolean(rawOptions.keepOnFail),
     seed: rawOptions.seed ?? 0x51a7c0de,
@@ -1893,7 +1910,8 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
     haCompact: options.haCompact,
     project: options.project,
     workerCoreCnt: options.workerCoreCnt,
-    shardCount: options.shardCount
+    shardCount: options.shardCount,
+    s3Port: options.s3Port
   })
   const profiles = profileArgsForOptions(options)
   const composeBase = [
@@ -1925,7 +1943,7 @@ export const runChaos = async (rawOptions = {}, deps = {}) => {
       s3Dsn: rawOptions.s3Dsn ?? process.env.ANYDB_S3_DSN ?? null,
       s3Endpoint: rawOptions.s3Endpoint ?? process.env.ANYDB_S3_ENDPOINT ?? null,
       s3Endpoints: rawOptions.s3Endpoints ?? null,
-      s3Port: rawOptions.s3Port ?? 9010,
+      s3Port: options.s3Port,
       s3AccessKey:
         rawOptions.s3AccessKey ??
         process.env.AWS_ACCESS_KEY_ID ??

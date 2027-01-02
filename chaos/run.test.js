@@ -479,6 +479,7 @@ describe('docker/chaos/run.js', () => {
       project: 'anydb_chaos_ws_5n'
     })
     try {
+      expect(ws.s3Port).toBe(9010)
       expect(Object.keys(ws.serviceIps)).toEqual([
         'anydb-1',
         'anydb-2',
@@ -1489,6 +1490,31 @@ describe('docker/chaos/run.js', () => {
     expect(nullSlotSamples[0].quorumCommitted).toBe(false)
     expect(nullSlotSamples[0].localAddr).toBe('127.0.0.1:9002')
     expect(nullSlotSamples[0].localAddrLi).toEqual(['127.0.0.1:9002'])
+
+    let leasedPayload = { ...validBase, owner_id: 1, owner_gen: 9 }
+    const leaseClient = createContainerProbeClient({
+      exec: async () => ({ code: 0, stdout: '127.0.0.1:39181', stderr: '' }),
+      composeBase: ['docker', 'compose', '-p', 'lease_probe'],
+      env: {},
+      adminToken: 'valid-bearer-token',
+      fetchImpl: async () => new Response(JSON.stringify(leasedPayload), { status: 200 })
+    })
+    const leasedSamples = await leaseClient.sampleConsensus({
+      nodes: ['anydb-1'],
+      step: 1,
+      generation: 9
+    })
+    expect(leasedSamples[0].ownerId).toBe(1)
+    expect(leasedSamples[0].ownerGen).toBe(9)
+
+    leasedPayload = { ...validBase, owner_id: 1 }
+    const partialSamples = await leaseClient.sampleConsensus({
+      nodes: ['anydb-1'],
+      step: 2,
+      generation: 9
+    })
+    expect('ownerId' in partialSamples[0]).toBe(false)
+    expect('ownerGen' in partialSamples[0]).toBe(false)
   })
 
   test('container probe client fails closed on S3 404 NoSuchBucket, invalid readFenceState/advanceGeneration, and drains response bodies', async () => {
